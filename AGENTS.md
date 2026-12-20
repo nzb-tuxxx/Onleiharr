@@ -30,7 +30,7 @@ Build / Run / Lint / Test Commands
 - Quick smoke: `python -m py_compile onleiharr/*.py onleiharr/_vendor/onleihe/*.py main.py`.
 - Test setup: `python -m pip install -e '.[test]' build twine`.
 - CI tests: `python -m pytest -m 'not browser and not private_live and not invasive_live'`.
-- Browser tests: install `python -m pip install -e '.[test,external-auth]'` and `python -m playwright install chromium`, then run `python -m pytest --run-browser -m 'browser and not private_live and not invasive_live'` with dummy credentials only.
+- Browser tests: install `python -m pip install -e '.[test,external-auth]'` and `python -m playwright install chromium`, then run `python -m pytest --run-browser --durations=10 -rP -m 'browser and not private_live and not invasive_live'` with dummy credentials only. Tests default to managed Chromium. Add `--system-browser` to check a local Chromium or Chrome installation.
 - Single pytest pattern: `pytest tests/test_file.py -k name_substring`.
 - Lint optional: `pip install ruff` then `ruff check .`.
 - Format optional: `pip install black` then `black onleiharr tests *.py`.

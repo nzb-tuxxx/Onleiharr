@@ -116,6 +116,27 @@ def _external_login_request(client: OnleiheClient) -> tuple[str, str, str]:
     return authorization_url, redirect_url, expected_state
 
 
+def _navigation_failure(exc: Exception) -> str:
+    """Expose only fixed categories. Browser messages can contain credentials."""
+    try:
+        from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+    except ImportError:
+        PlaywrightTimeoutError = TimeoutError
+
+    if isinstance(exc, PlaywrightTimeoutError):
+        return "navigation timed out"
+    for code, reason in (
+        ("net::ERR_CONNECTION_REFUSED", "connection refused"),
+        ("net::ERR_NAME_NOT_RESOLVED", "DNS resolution failed"),
+        ("net::ERR_CONNECTION_RESET", "connection reset"),
+        ("net::ERR_ABORTED", "navigation aborted"),
+        ("net::ERR_CERT_", "certificate error"),
+    ):
+        if code in str(exc):
+            return reason
+    return "browser error"
+
+
 def _run_external_login_browser(
     authorization_url: str,
     redirect_url: str,
@@ -162,11 +183,12 @@ def _run_external_login_browser(
 
     try:
         with sync_pw() as playwright:
+            launch_timeout = remaining_ms()
             try:
                 browser = playwright.chromium.launch(
                     executable_path=_find_system_browser(),
                     headless=headless,
-                    timeout=remaining_ms(),
+                    timeout=launch_timeout,
                 )
             except Exception:
                 raise OnleiheAuthError(
@@ -186,12 +208,14 @@ def _run_external_login_browser(
                         ]
                     },
                 )
+                navigation_timeout = remaining_ms()
                 try:
-                    page.goto(authorization_url, timeout=remaining_ms())
-                except Exception:
+                    page.goto(authorization_url, timeout=navigation_timeout)
+                except Exception as exc:
                     if callback_url is None:
                         raise OnleiheAuthError(
-                            "Failed to navigate to authorization URL"
+                            f"Failed to navigate to authorization URL: {_navigation_failure(exc)} "
+                            f"({navigation_timeout:.0f} ms remaining at navigation start)"
                         ) from None
 
                 if login_handler is not None and callback_url is None:

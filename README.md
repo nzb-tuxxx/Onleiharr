@@ -274,8 +274,12 @@ HTTP server. In a virtual environment, run the following commands.
 ```sh
 python -m pip install -e '.[test,external-auth]'
 python -m playwright install chromium
-python -m pytest --run-browser -m 'browser and not private_live and not invasive_live'
+python -m pytest --run-browser --durations=10 -rP -m 'browser and not private_live and not invasive_live'
 ```
+
+Browser tests use the Chromium version installed by Playwright. Add
+`--system-browser` to the pytest command to test your installed Chromium or
+Chrome instead. Onleiharr itself still prefers the system browser.
 
 ### Test a CI build
 

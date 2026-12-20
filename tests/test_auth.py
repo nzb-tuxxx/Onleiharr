@@ -246,3 +246,28 @@ def test_browser_failure_closes_resources(
     if phase != "launch":
         launch.return_value.close.assert_called_once()
     client.login_open_id.assert_not_called()
+
+
+def test_deadline_before_navigation_is_preserved(
+    browser_login: BrowserLogin, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    login, _, page, _ = browser_login
+    monkeypatch.setattr(auth, "time", Mock(monotonic=Mock(side_effect=[0, 0, 2])))
+    with pytest.raises(OnleiheAuthError, match="Timed out waiting"):
+        login()
+    page.goto.assert_not_called()
+
+
+def test_navigation_error_is_sanitized(
+    browser_login: BrowserLogin, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    login, _, page, _ = browser_login
+    monkeypatch.setattr(auth, "time", Mock(monotonic=Mock(side_effect=[0, 0, 0.25])))
+    page.goto.side_effect = RuntimeError(
+        "net::ERR_CONNECTION_REFUSED at https://library.invalid/?code=private"
+    )
+    with pytest.raises(OnleiheAuthError, match="connection refused") as error:
+        login()
+    assert "750 ms remaining" in str(error.value)
+    assert "private" not in str(error.value)
+    assert "library.invalid" not in str(error.value)

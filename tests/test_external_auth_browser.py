@@ -7,6 +7,7 @@ import threading
 import traceback
 from collections.abc import Iterator
 from functools import partial
+from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler
 from http.server import ThreadingHTTPServer
 from urllib.parse import parse_qs
@@ -91,6 +92,15 @@ def provider() -> Iterator[str]:
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
+            # Exercise the actual HTTP listener before starting the browser clock.
+            probe = HTTPConnection("127.0.0.1", server.server_port, timeout=3)
+            try:
+                probe.request("GET", "/login?code=unrelated")
+                with probe.getresponse() as response:
+                    assert response.status == 200
+                    assert response.read() == FORM
+            finally:
+                probe.close()
             yield f"http://127.0.0.1:{server.server_port}"
         finally:
             server.shutdown()
@@ -123,7 +133,7 @@ def test_oidc_exchange(provider: str, state: str) -> None:
             redirect_url=REDIRECT,
             expected_state=state,
             headless=True,
-            timeout_secs=10,
+            timeout_secs=30,
             login_handler=partial(
                 munich_login_handler, username="reader", password="dummy-secret"
             ),
