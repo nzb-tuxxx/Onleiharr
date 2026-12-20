@@ -12,7 +12,7 @@ from http.server import BaseHTTPRequestHandler
 from http.server import ThreadingHTTPServer
 from urllib.parse import parse_qs
 
-import httpx
+import httpx2
 import pytest
 
 from onleiharr._vendor.onleihe import OnleiheAuthError, OnleiheClient
@@ -112,14 +112,14 @@ def test_oidc_exchange(provider: str, state: str) -> None:
     sessions = []
     exchanges = []
 
-    def exchange(request: httpx.Request) -> httpx.Response:
+    def exchange(request: httpx2.Request) -> httpx2.Response:
         assert request.url.path == "/user-application/v1/auth/login"
         exchanges.append(json.loads(request.content))
-        return httpx.Response(
+        return httpx2.Response(
             200, json={"accessToken": "token", "refreshToken": "refresh"}
         )
 
-    with httpx.Client(transport=httpx.MockTransport(exchange)) as http:
+    with httpx2.Client(transport=httpx2.MockTransport(exchange)) as http:
         client = OnleiheClient(
             host="library.invalid",
             library_id="lib",
