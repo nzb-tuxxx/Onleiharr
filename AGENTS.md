@@ -9,9 +9,9 @@ Repository Map
 - onleiharr/cli.py: argparse subcommands, logging, watcher loop, manual downloads, notifications, and lend/reserve logic.
 - onleiharr/config.py: TOML config loading, env/CLI precedence, default config generation.
 - onleiharr/gourou.py: libgourou command wrappers for ACSM download, ADEPT, and optional DRM removal.
-- onleiharr/_vendor/onleihe/: vendored Onleihe v3 API client based on httpx.
+- onleiharr/_vendor/onleihe/: vendored Onleihe v3 API client based on httpx2.
 - pyproject.toml: hatchling/hatch-vcs packaging metadata, console entrypoint `onleiharr`.
-- requirements.txt: runtime deps (apprise, httpx, tomli for Python < 3.11).
+- requirements.txt: runtime deps (apprise, httpx2, tomli for Python < 3.11).
 - tests/: pytest coverage for config, watcher/download behavior, Gourou readiness, and vendored API-facing behavior.
 - onleiharr.toml: user runtime config; may contain secrets; do not commit.
 - apprise.yml: legacy Apprise config; optional.
@@ -78,7 +78,7 @@ Vendored API Rules
 - The vendored client lives under `onleiharr/_vendor/onleihe`.
 - Onleiharr code imports it via `onleiharr._vendor.onleihe`, not top-level `onleihe`.
 - If API behavior is missing, adjust the vendored client cleanly; do not add API payload workarounds in watcher logic.
-- Keep httpx timeouts/retries bounded and avoid logging tokens or credentials.
+- Keep httpx2 timeouts/retries bounded and avoid logging tokens or credentials.
 
 Coding Style
 - Follow PEP8; prefer Black-compatible formatting.
@@ -90,7 +90,7 @@ Coding Style
 - Keep I/O at top-level; avoid side effects on import beyond config parsing.
 
 Error Handling
-- Network calls go through the vendored httpx API client.
+- Network calls go through the vendored httpx2 API client.
 - Avoid swallowing unexpected exceptions silently; log meaningful context without secrets.
 - Mutating API calls (`lend`, `reserve`, returns) must remain bounded and intentional.
 - Do not expose usernames, passwords, tokens, ACSM URLs, or full API responses in normal logs.

@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import gzip
 from typing import Any
 
-import httpx
+import httpx2
 import pytest
 
 from onleiharr._vendor.onleihe.client import OnleiheClient
@@ -111,12 +112,25 @@ def test_login_open_id_exchanges_code_with_onleihe_api():
     assert session.refresh_token == "refresh"
 
 
+def test_domain_mappings_use_httpx2_encodings_and_decode_gzip() -> None:
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        assert request.headers["Accept-Encoding"] == client.headers["Accept-Encoding"]
+        return httpx2.Response(
+            200,
+            headers={"Content-Encoding": "gzip"},
+            content=gzip.compress(b'[{"onleiheId":"test"}]'),
+        )
+
+    with httpx2.Client(transport=httpx2.MockTransport(handler)) as client:
+        assert OnleiheClient(client=client).get_domain_mappings() == [{"onleiheId": "test"}]
+
+
 def test_login_does_not_send_stale_bearer_token():
     authorization_headers = []
 
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx2.Request) -> httpx2.Response:
         authorization_headers.append(request.headers.get("Authorization"))
-        return httpx.Response(
+        return httpx2.Response(
             200,
             json={"accessToken": "new-access", "refreshToken": "new-refresh"},
         )
@@ -125,7 +139,7 @@ def test_login_does_not_send_stale_bearer_token():
         host="example.invalid",
         onleihe_id="onleihe-id",
         library_id="library-id",
-        client=httpx.Client(transport=httpx.MockTransport(handler)),
+        client=httpx2.Client(transport=httpx2.MockTransport(handler)),
     )
     client.session = SessionState(access_token="stale-access", refresh_token="stale-refresh")
 
@@ -136,14 +150,14 @@ def test_login_does_not_send_stale_bearer_token():
 
 @pytest.mark.parametrize("status_code", [401, 403])
 def test_refresh_reclassifies_rejected_token_as_auth_error(status_code):
-    def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(status_code, json={"message": "rejected"})
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(status_code, json={"message": "rejected"})
 
     client = OnleiheClient(
         host="example.invalid",
         onleihe_id="onleihe-id",
         library_id="library-id",
-        client=httpx.Client(transport=httpx.MockTransport(handler)),
+        client=httpx2.Client(transport=httpx2.MockTransport(handler)),
     )
     client.session = SessionState(access_token="access", refresh_token="refresh")
 
@@ -154,14 +168,14 @@ def test_refresh_reclassifies_rejected_token_as_auth_error(status_code):
 
 
 def test_login_reclassifies_rejected_credentials_as_auth_error():
-    def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(401, json={"message": "rejected"})
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(401, json={"message": "rejected"})
 
     client = OnleiheClient(
         host="example.invalid",
         onleihe_id="onleihe-id",
         library_id="library-id",
-        client=httpx.Client(transport=httpx.MockTransport(handler)),
+        client=httpx2.Client(transport=httpx2.MockTransport(handler)),
     )
 
     with pytest.raises(OnleiheAuthError) as exc_info:
@@ -299,10 +313,10 @@ def test_anonymous_search_preserves_library_context_without_user_id():
 
 
 def test_transport_timeout_is_normalized_to_api_error():
-    def handler(request: httpx.Request) -> httpx.Response:
-        raise httpx.ConnectTimeout("timed out")
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        raise httpx2.ConnectTimeout("timed out")
 
-    http_client = httpx.Client(transport=httpx.MockTransport(handler))
+    http_client = httpx2.Client(transport=httpx2.MockTransport(handler))
     client = OnleiheClient(
         host="example.invalid",
         onleihe_id="onleihe-id",
@@ -316,11 +330,11 @@ def test_transport_timeout_is_normalized_to_api_error():
 def test_cross_origin_download_does_not_send_onleihe_bearer_token():
     authorization_headers: list[str | None] = []
 
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx2.Request) -> httpx2.Response:
         authorization_headers.append(request.headers.get("Authorization"))
-        return httpx.Response(200, content=b"acsm")
+        return httpx2.Response(200, content=b"acsm")
 
-    http_client = httpx.Client(transport=httpx.MockTransport(handler))
+    http_client = httpx2.Client(transport=httpx2.MockTransport(handler))
     client = OnleiheClient(host="example.invalid", client=http_client)
     client.session = SessionState(access_token="secret-access-token")
 
@@ -333,11 +347,11 @@ def test_cross_origin_download_does_not_send_onleihe_bearer_token():
 def test_same_origin_download_keeps_onleihe_bearer_token():
     authorization_headers: list[str | None] = []
 
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx2.Request) -> httpx2.Response:
         authorization_headers.append(request.headers.get("Authorization"))
-        return httpx.Response(200, content=b"acsm")
+        return httpx2.Response(200, content=b"acsm")
 
-    http_client = httpx.Client(transport=httpx.MockTransport(handler))
+    http_client = httpx2.Client(transport=httpx2.MockTransport(handler))
     client = OnleiheClient(host="example.invalid", client=http_client)
     client.session = SessionState(access_token="secret-access-token")
 
@@ -348,10 +362,10 @@ def test_same_origin_download_keeps_onleihe_bearer_token():
 
 
 def test_download_error_does_not_expose_url_secrets():
-    def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(500, text="failure")
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(500, text="failure")
 
-    http_client = httpx.Client(transport=httpx.MockTransport(handler))
+    http_client = httpx2.Client(transport=httpx2.MockTransport(handler))
     client = OnleiheClient(host="example.invalid", client=http_client)
 
     with pytest.raises(OnleiheAPIError) as exc_info:
@@ -373,11 +387,11 @@ def test_download_rejects_insecure_http_url():
 def test_maintenance_active_uses_rest_status_code():
     status_codes = [200, 404]
 
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx2.Request) -> httpx2.Response:
         assert request.url == "https://api.onleihe.de/maintenance"
-        return httpx.Response(status_codes.pop(0), text="Wartungsseite aktiviert")
+        return httpx2.Response(status_codes.pop(0), text="Wartungsseite aktiviert")
 
-    http_client = httpx.Client(transport=httpx.MockTransport(handler))
+    http_client = httpx2.Client(transport=httpx2.MockTransport(handler))
     client = OnleiheClient(
         host="example.invalid",
         onleihe_id="onleihe-id",
@@ -389,8 +403,8 @@ def test_maintenance_active_uses_rest_status_code():
 
 
 def test_no_such_element_response_is_not_found_error():
-    def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(
             500,
             json={
                 "message": "List is empty.",
@@ -400,7 +414,7 @@ def test_no_such_element_response_is_not_found_error():
             },
         )
 
-    http_client = httpx.Client(transport=httpx.MockTransport(handler))
+    http_client = httpx2.Client(transport=httpx2.MockTransport(handler))
     client = OnleiheClient(
         host="example.invalid",
         onleihe_id="onleihe-id",

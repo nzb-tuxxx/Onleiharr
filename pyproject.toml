@@ -13,7 +13,7 @@ license-files = ["LICENSE"]
 requires-python = ">=3.10"
 dependencies = [
   "apprise",
-  "httpx>=0.25",
+  "httpx2>=2.14",
   "tomli; python_version < '3.11'",
 ]
 
