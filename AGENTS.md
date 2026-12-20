@@ -28,12 +28,20 @@ Build / Run / Lint / Test Commands
 - Bare `onleiharr` remains temporarily compatible as a watcher invocation but is deprecated.
 - Source shim: `python main.py`.
 - Quick smoke: `python -m py_compile onleiharr/*.py onleiharr/_vendor/onleihe/*.py main.py`.
-- Tests: `pytest`.
+- Test setup: `python -m pip install -e '.[test]' build twine`.
+- CI tests: `python -m pytest -m 'not private_live and not invasive_live'`.
 - Single pytest pattern: `pytest tests/test_file.py -k name_substring`.
 - Lint optional: `pip install ruff` then `ruff check .`.
 - Format optional: `pip install black` then `black onleiharr tests *.py`.
-- Build: `python -m build --no-isolation`.
+- Build: `python -m build` then `python -m twine check --strict dist/*`.
 - Docker build: `docker build -t onleiharr .`.
+
+GitHub Actions and releases
+- Validate workflows with `actionlint`. CI tests Python 3.10 through 3.14 and builds both distributions in parallel. Keep the aggregate check named `CI passed`.
+- After a successful run, configure a main ruleset requiring PRs and an up-to-date `CI passed` check, blocking force pushes and deletion. No additional review is required.
+- Preserve the original wheel and sdist filenames with separate unarchived uploads. PR versions include the PR number and checked-out merge commit hash. Test downloaded wheels with `pipx install --suffix=-ci --force ./<wheel>.whl` and `onleiharr-ci --version`.
+- Configure the GitHub environment `pypi` for tags `v*` only, without an approval gate. Register the PyPI Trusted Publisher for `nzb-tuxxx/Onleiharr`, workflow `release.yml`, environment `pypi`. Only the publish job needs OIDC write access.
+- Publish through GitHub Releases targeting main. Set the pre-release checkbox for alpha, beta and RC tags. CI validates the tag against both distributions before publishing directly to PyPI. Never publish PR or development builds.
 
 Configuration Expectations
 - `onleiharr.toml` must define:

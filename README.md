@@ -1,5 +1,7 @@
 # Onleiharr
 
+[![CI](https://github.com/nzb-tuxxx/Onleiharr/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/nzb-tuxxx/Onleiharr/actions/workflows/ci.yml)
+
 > [!WARNING]
 > **Onleiharr 0.3 is a Public Beta for Onleihe v3 only.**
 >
@@ -249,8 +251,42 @@ build context and image layers.
 
 ## Development
 - Smoke: `python -m py_compile onleiharr/*.py onleiharr/_vendor/onleihe/*.py main.py`
-- Tests: `pytest`
-- Build: `python -m build --no-isolation`
+- Install test and build tools in a virtual environment with `python -m pip install -e '.[test]' build twine`.
+- Run the CI tests with `python -m pytest -m 'not private_live and not invasive_live'`.
+- Build in a clean checkout with `python -m build` and check both distributions with `python -m twine check --strict dist/*`.
+
+### Test a CI build
+
+[CI runs](https://github.com/nzb-tuxxx/Onleiharr/actions/workflows/ci.yml) test
+Python 3.10 through 3.14 on PRs targeting `main`, pushes to `main` and manual
+runs. Sign in to GitHub and open a run's summary. Download the wheel or the
+source distribution directly within 30 days. Check the test results separately,
+since the build runs in parallel. Only install code you trust.
+
+A PR wheel identifies the PR and the tested merge commit. For example, use the
+actual downloaded filename in place of the sample below.
+
+```bash
+pipx install --suffix=-ci --force ./onleiharr-0.3.1.dev2+pr42.g9876543-py3-none-any.whl
+onleiharr-ci --version
+```
+
+The suffix keeps the test executable separate. Use `-c` with a separate config
+when testing account operations. Remove the test installation with
+`pipx uninstall onleiharr-ci`.
+
+### Publish a release
+
+Once CI passes on `main`, open [GitHub Releases](https://github.com/nzb-tuxxx/Onleiharr/releases/new).
+Create a new tag targeting `main` and generate the release notes. Use
+`v0.3.0` for the first stable v3 release. For a future beta or release candidate,
+use a tag such as `v0.4.0b1` or `v0.4.0rc1` and select **Set as a pre-release**.
+
+**Publish release** triggers CI and automatically uploads the checked wheel
+and source distribution to PyPI. A draft or a tag push alone does not publish.
+Check the workflow result and the [PyPI files](https://pypi.org/project/onleiharr/#files).
+If validation fails, the GitHub release remains visible. Retry transient errors
+in Actions and use a new version for code corrections.
 
 ## Runtime Behavior
 - First poll primes the in-memory cache without sending new-media notifications.
