@@ -31,6 +31,7 @@ classifiers = [
 ]
 
 [project.optional-dependencies]
+test = ["pytest"]
 external-auth = ["playwright>=1.50"]
 
 [project.urls]
