@@ -3,9 +3,11 @@
 [![CI](https://github.com/nzb-tuxxx/Onleiharr/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/nzb-tuxxx/Onleiharr/actions/workflows/ci.yml)
 
 > [!WARNING]
-> **Onleiharr 0.3.0 and later require Onleihe v3.**
-> If your library still uses Onleihe v2, stay on the last compatible release with
-> `pipx install --force 'onleiharr==0.2.1'`. Avoid upgrading until your library migrates.
+> **Onleiharr 0.3 is a Public Beta for Onleihe v3 only.**
+>
+> Install the 0.3 beta only if your Onleihe account/library already uses Onleihe v3. The beta can still contain bugs; please report issues at <https://github.com/nzb-tuxxx/Onleiharr/issues>.
+>
+> Onleihe v2 users should stay on the latest stable v2-compatible release. Install the Onleihe v3 beta using the exact version `0.3.0b4`; do not enable pre-releases globally because that can also select incompatible pre-release dependencies.
 
 Onleiharr watches Onleihe v3 products, product series, and category searches, sends notifications for new media, and can auto-lend/reserve matching items. The Onleihe v3 API client is vendored under `onleiharr/_vendor/onleihe`; no separate `onleihe` PyPI package is required.
 
@@ -19,15 +21,18 @@ Onleiharr watches Onleihe v3 products, product series, and category searches, se
 ## Installation
 Requirements: Python 3.10+.
 
-For Onleihe v3, install the stable release with `pipx install onleiharr`.
-Use `pipx upgrade onleiharr` to upgrade and `onleiharr --version` to check the
-installed version. If you previously pinned a beta, replace it with
-`pipx install --force onleiharr`. With pip, use `python -m pip install --upgrade onleiharr`.
+Stable / Onleihe v2-compatible:
+- `pipx install onleiharr`
+- `pipx upgrade onleiharr`
+- `onleiharr --version`
 
-**Migrating from Onleihe v2** — Back up and move your old config before
-starting Onleiharr 0.3.0. The v3 configuration uses product and category IDs
-instead of legacy URLs. On first start, follow the interactive wizard or run
-`onleiharr --init-config` and choose the dummy config template.
+Public Beta / Onleihe v3:
+- pipx install or replacement: `pipx install --force 'onleiharr==0.3.0b4'`
+- pip install: `pip install 'onleiharr==0.3.0b4'`
+- pip upgrade: `pip install --upgrade 'onleiharr==0.3.0b4'`
+- `onleiharr --version`
+
+Before starting the 0.3 beta after upgrading from a v2-compatible Onleiharr release, move or remove your old config file. The old v2 config format is not compatible with 0.3 because watches now use Onleihe v3 product/category IDs instead of legacy URLs. On first start, Onleiharr can create a new config with the interactive wizard; alternatively run `onleiharr --init-config` and choose the dummy config template.
 
 From source:
 - `pip install -r requirements.txt`
