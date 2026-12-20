@@ -128,7 +128,7 @@ def test_browser_intercepts_only_correct_callback(
     login, launch, page, client = browser_login
     monkeypatch.setattr(auth, "_find_system_browser", lambda: executable)
 
-    def handle(current: MagicMock) -> None:
+    def handle(current: MagicMock, remaining: Callable, received: Callable) -> None:
         current.goto.assert_called_once()
         session = current.context.new_cdp_session.return_value
         intercept = session.on.call_args.args[1]
@@ -151,7 +151,8 @@ def test_browser_intercepts_only_correct_callback(
 
     handler = Mock(side_effect=handle)
     assert login(handler).access_token == "ok"
-    handler.assert_called_once_with(page)
+    handler.assert_called_once()
+    assert handler.call_args.args[0] is page
     assert launch.call_args.kwargs["executable_path"] == executable
     assert launch.call_args.kwargs["headless"]
     client.login_open_id.assert_called_once_with("one-time", redirect_url=REDIRECT)

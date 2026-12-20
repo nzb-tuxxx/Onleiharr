@@ -64,8 +64,11 @@ def test_auto_login_passes_credentials_only_to_handler(
     assert kwargs["timeout_secs"] == 60
     assert "username" not in kwargs and "password" not in kwargs
     page = Mock()
-    kwargs["login_handler"](page)
-    handler.assert_called_once_with(page, username="reader", password="dummy-secret")
+    remaining, received = Mock(), Mock()
+    kwargs["login_handler"](page, remaining, received)
+    handler.assert_called_once_with(
+        page, remaining, received, username="reader", password="dummy-secret"
+    )
     stdout, stderr = capsys.readouterr()
     for secret in ("reader", "dummy-secret", "sensitive"):
         assert secret not in stdout + stderr + caplog.text

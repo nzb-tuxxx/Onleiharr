@@ -122,7 +122,9 @@ def _run_external_login_browser(
     expected_state: str,
     headless: bool,
     timeout_secs: float,
-    login_handler: Callable[[Page], None] | None = None,
+    login_handler: (
+        Callable[[Page, Callable[[], float], Callable[[], bool]], None] | None
+    ) = None,
     *,
     client: OnleiheClient,
 ) -> SessionState:
@@ -198,8 +200,13 @@ def _run_external_login_browser(
                         raise OnleiheAuthError(
                             "Login page redirected to an unexpected origin"
                         )
-                    page.set_default_timeout(remaining_ms())
-                    login_handler(page)
+
+                    def callback_received() -> bool:
+                        return callback_url is not None or _is_callback(
+                            page.url, redirect_url
+                        )
+
+                    login_handler(page, remaining_ms, callback_received)
 
                 while callback_url is None:
                     if _is_callback(page.url, redirect_url):
@@ -283,8 +290,14 @@ def external_login_automated(
             "Automated login is not supported for this unknown provider"
         )
 
-    def _handler(page: Page) -> None:
-        handler(page, username=username, password=password)
+    def _handler(
+        page: Page,
+        remaining_ms: Callable[[], float],
+        callback_received: Callable[[], bool],
+    ) -> None:
+        handler(
+            page, remaining_ms, callback_received, username=username, password=password
+        )
 
     return _run_external_login_browser(
         authorization_url,

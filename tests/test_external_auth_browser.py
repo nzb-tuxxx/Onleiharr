@@ -39,13 +39,31 @@ def provider() -> Iterator[str]:
                 "/readonly": FORM.replace(
                     b'type="password"', b'type="password" readonly'
                 ),
+                "/foreign": FORM.replace(
+                    b'action="/login"', b'action="http://127.0.0.1:1/login"'
+                ),
+                "/override": FORM.replace(
+                    b'name="LLOGIN"',
+                    b'name="LLOGIN" formaction="http://127.0.0.1:1/login"',
+                ),
+                "/changed": FORM.replace(
+                    b'name="LPASSW"',
+                    b'''name="LPASSW" oninput="this.form.action='http://127.0.0.1:1/'"''',
+                ),
                 "/unknown": b"<form><input name='other'></form>",
                 "/consent": b"""
                     <a href="/help">Hilfe</a>
                     <form action="https://library.invalid/" method="get">
                         <input type="hidden" name="code" value="one-time-code">
                         <input type="hidden" name="state" value="test-state">
-                        <input type="submit" value="Zustimmen">
+                        <script>
+                            setTimeout(() => {
+                                const button = document.createElement('input');
+                                button.type = 'submit';
+                                button.value = 'Zustimmen';
+                                document.forms[0].appendChild(button);
+                            }, 350);
+                        </script>
                     </form>""",
             }
             self.send_response(200)
@@ -130,7 +148,13 @@ def test_oidc_exchange(provider: str, state: str) -> None:
 
 @pytest.mark.parametrize(
     ("path", "message"),
-    [("/readonly", "fill password"), ("/unknown", "missing the username")],
+    [
+        ("/readonly", "fill password"),
+        ("/unknown", "missing the username"),
+        ("/foreign", "unexpected origin"),
+        ("/override", "unexpected origin"),
+        ("/changed", "unexpected origin"),
+    ],
 )
 def test_bad_form(
     provider: str, path: str, message: str, caplog: pytest.LogCaptureFixture

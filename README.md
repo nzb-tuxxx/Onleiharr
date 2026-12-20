@@ -113,7 +113,9 @@ the private session file. Explicit `--login` and
 `--login --login-browser` remain interactive and work without the service's
 credential environment. Only automatic login requires both credentials.
 
-The watcher allows up to five automated login attempts at startup and up to
+The browser shares one `timeout_secs` budget per attempt across navigation,
+the login form, consent and the callback. The watcher allows up to five
+automated login attempts at startup and up to
 five across all phases of an interrupted poll cycle. Set `max_login_attempts`
 to a positive integer to change this limit. Confirmed maintenance does not
 consume attempts. A complete poll resets the counter. If recovery is disabled
