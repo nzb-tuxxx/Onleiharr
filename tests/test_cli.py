@@ -1986,10 +1986,29 @@ def test_automatic_login_disabled(oidc_config: AppConfig, watcher: Mock) -> None
     cli.notify_external_auth_required.assert_called_once()
 
 
+@pytest.mark.parametrize("missing", ["username", "password"])
+def test_missing_credentials_only_block_automated_login(
+    oidc_config: AppConfig, watcher: Mock, missing: str
+) -> None:
+    setattr(oidc_config.external_auth, missing, None)
+    cli.login(watcher, oidc_config)
+    watcher.refresh.assert_called_once()
+    watcher.refresh.side_effect = OnleiheAuthError("expired")
+    with pytest.raises(cli.ConfigError, match="requires library credentials"):
+        cli.login(watcher, oidc_config)
+    cli.external_login_automated.assert_not_called()
+
+
 @pytest.mark.parametrize("browser", [False, True])
 def test_explicit_login_never_uses_automatic_flow(
     oidc_config: AppConfig, monkeypatch: pytest.MonkeyPatch, browser: bool
 ) -> None:
+    monkeypatch.delenv("ONLEIHARR_EXTERNAL_USERNAME", raising=False)
+    monkeypatch.delenv("ONLEIHARR_EXTERNAL_PASSWORD", raising=False)
+    path = oidc_config.config_path
+    original = path.read_text().split("auto_login = true")[0] + "auto_login = true\n"
+    path.write_text(original)
+    monkeypatch.setattr(cli, "recover_invalid_config_or_exit", Mock(side_effect=AssertionError))
     monkeypatch.setattr(sys, "stdin", TtyStringIO())
     monkeypatch.setattr(sys, "stdout", TtyStringIO())
     monkeypatch.setattr(cli, "external_login_automated", Mock())
@@ -2010,6 +2029,7 @@ def test_explicit_login_never_uses_automatic_flow(
     if browser:
         args.append("--login-browser")
     assert cli.main(args) == 0
+    assert path.read_text() == original
     save.assert_called_once()
     assert (
         cli.load_session(oidc_config.credentials.session_path).access_token == "token"

@@ -16,6 +16,12 @@ from onleiharr.config import (
 )
 
 
+@pytest.fixture(autouse=True)
+def isolate_external_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("ONLEIHARR_EXTERNAL_USERNAME", raising=False)
+    monkeypatch.delenv("ONLEIHARR_EXTERNAL_PASSWORD", raising=False)
+
+
 def write_config(tmp_path: Path, body: str) -> Path:
     path = tmp_path / "onleiharr.toml"
     path.write_text(body, encoding="utf-8")
@@ -346,24 +352,10 @@ password = "toml-pass"
     assert config.external_auth.password == "toml-pass"
 
 
-def test_external_auth_username_without_password_raises(tmp_path: Path):
-    body = _open_id_config() + """
-[external_auth]
-auto_login = true
-username = "only-user"
-"""
-    with pytest.raises(ConfigError, match="both username and password"):
-        load_config(write_config(tmp_path, body))
-
-
-def test_external_auth_password_without_username_raises(tmp_path: Path):
-    body = _open_id_config() + """
-[external_auth]
-auto_login = true
-password = "only-pass"
-"""
-    with pytest.raises(ConfigError, match="both username and password"):
-        load_config(write_config(tmp_path, body))
+@pytest.mark.parametrize("entry", ["", 'username = "reader"', 'password = "dummy"'])
+def test_external_credentials_optional_when_loading_config(tmp_path: Path, entry: str) -> None:
+    body = _open_id_config() + f"\n[external_auth]\nauto_login = true\n{entry}\n"
+    assert load_config(write_config(tmp_path, body)).external_auth.auto_login
 
 
 def test_external_auth_empty_strings_ignored(tmp_path: Path):

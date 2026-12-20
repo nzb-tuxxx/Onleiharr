@@ -573,11 +573,8 @@ def _load_external_auth(
     password = environ.get("ONLEIHARR_EXTERNAL_PASSWORD", section.get("password"))
     password = password if password and password.strip() else None
 
-    if auto_login and (not username or not password):
-        raise ConfigError(
-            "external_auth: auto_login requires both username and password."
-        )
-
+    # Only the automatic login path needs credentials. An interactive
+    # renewal may run outside the environment of the watcher service.
     return ExternalAuthConfig(
         auto_login=auto_login,
         headless=headless,

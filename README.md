@@ -109,7 +109,9 @@ Set `headless = false` for a visible browser on a desktop.
 
 Onleiharr first tries to refresh the saved session. A missing or expired
 session can trigger a browser login. Each successful login or refresh updates
-the private session file. Explicit `--login` remains interactive.
+the private session file. Explicit `--login` and
+`--login --login-browser` remain interactive and work without the service's
+credential environment. Only automatic login requires both credentials.
 
 The watcher allows up to five automated login attempts at startup and up to
 five across all phases of an interrupted poll cycle. Set `max_login_attempts`
