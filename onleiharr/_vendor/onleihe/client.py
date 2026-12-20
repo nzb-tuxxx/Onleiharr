@@ -4,7 +4,7 @@ import time
 from typing import Any, Callable
 from urllib.parse import urlencode, urlsplit, urlunsplit
 
-import httpx
+import httpx2
 
 from .exceptions import OnleiheAPIError, OnleiheAuthError, OnleiheNotFoundError
 from .models import (
@@ -58,7 +58,7 @@ class OnleiheClient:
         user_agent: str = DEFAULT_USER_AGENT,
         timeout: float = 20.0,
         category_elements_cache_ttl_secs: float = DEFAULT_CATEGORY_ELEMENTS_CACHE_TTL_SECS,
-        client: httpx.Client | None = None,
+        client: httpx2.Client | None = None,
         session_callback: Callable[[SessionState], None] | None = None,
     ) -> None:
         self.host = host
@@ -69,7 +69,7 @@ class OnleiheClient:
         self.api_base_url = api_base_url.rstrip("/")
         self.session = SessionState(onleihe_id=onleihe_id, library_id=library_id)
         self._owns_client = client is None
-        self._client = client or httpx.Client(timeout=timeout, follow_redirects=True)
+        self._client = client or httpx2.Client(timeout=timeout, follow_redirects=True)
         self._session_callback = session_callback
         self._category_elements_cache_ttl_secs = category_elements_cache_ttl_secs
         self._category_elements_cache: dict[tuple[str, ...], tuple[float, dict[str, Any]]] = {}
@@ -803,7 +803,7 @@ class OnleiheClient:
         auth: bool = True,
         expected_statuses: set[int] | None = None,
         _retried: bool = False,
-    ) -> httpx.Response:
+    ) -> httpx2.Response:
         url = path if path.startswith("http") else f"{self.api_base_url}{path}"
         safe_url = _url_without_secrets(url)
         api_origin = _same_origin(url, self.api_base_url)
@@ -843,7 +843,7 @@ class OnleiheClient:
             payload=payload,
         )
 
-    def _json(self, response: httpx.Response) -> dict[str, Any]:
+    def _json(self, response: httpx2.Response) -> dict[str, Any]:
         payload = _safe_json(response)
         if isinstance(payload, dict):
             return payload
@@ -888,13 +888,13 @@ class OnleiheClient:
         params: dict[str, Any] | None,
         json: dict[str, Any] | None,
         headers: dict[str, str],
-    ) -> httpx.Response:
-        last_error: httpx.HTTPError | None = None
+    ) -> httpx2.Response:
+        last_error: httpx2.HTTPError | None = None
         safe_url = _url_without_secrets(url)
         for attempt in range(3):
             try:
                 return self._client.request(method, url, params=params, json=json, headers=headers)
-            except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError) as exc:
+            except (httpx2.TimeoutException, httpx2.NetworkError, httpx2.RemoteProtocolError) as exc:
                 last_error = exc
                 if method.upper() not in {"GET", "HEAD"} or attempt == 2:
                     raise OnleiheAPIError(
@@ -907,7 +907,7 @@ class OnleiheClient:
         ) from None
 
 
-def _safe_json(response: httpx.Response):
+def _safe_json(response: httpx2.Response):
     try:
         return response.json()
     except ValueError:
