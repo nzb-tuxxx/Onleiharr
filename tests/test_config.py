@@ -418,3 +418,32 @@ auto_login = false
     assert config.external_auth.auto_login is False
     assert config.external_auth.username is None
     assert config.credentials.auth_type == "open_id"
+
+
+@pytest.mark.parametrize(
+    "setting",
+    [
+        'auto_login = "false"',
+        "headless = 0",
+        'timeout_secs = "120"',
+        "timeout_secs = nan",
+        "timeout_secs = inf",
+        "timeout_secs = true",
+        "max_login_attempts = false",
+        "max_login_attempts = 0",
+        "max_login_attempts = 1.5",
+        "username = 123",
+        "password = []",
+    ],
+)
+def test_external_auth_rejects_invalid_values(tmp_path: Path, setting: str) -> None:
+    path = write_config(tmp_path, _open_id_config() + f"\n[external_auth]\n{setting}\n")
+    with pytest.raises(ConfigError, match="external_auth"):
+        load_config(path, env={})
+
+
+def test_external_password_preserves_significant_spaces(tmp_path: Path) -> None:
+    path = write_config(
+        tmp_path, _open_id_config() + '\n[external_auth]\npassword = " test "\n'
+    )
+    assert load_config(path, env={}).external_auth.password == " test "

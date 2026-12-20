@@ -318,10 +318,10 @@ def matches_filter(
         raise ValueError(f"Unsupported keyword match mode: {mode}")
 
     keywords = [entry.casefold() for entry in entries]
-    for field in fields:
-        if not field:
+    for value in fields:
+        if not value:
             continue
-        haystack = str(field).casefold()
+        haystack = str(value).casefold()
         for keyword in keywords:
             start = haystack.find(keyword)
             while start >= 0:
@@ -450,29 +450,43 @@ def create_onleihe_client(config: AppConfig) -> OnleiheClient:
     )
 
 
+def _automatic_login(client: OnleiheClient, config: AppConfig) -> None:
+    settings = config.external_auth
+    if not settings.username or not settings.password:
+        raise ConfigError("Automatic login requires library credentials.")
+    external_login_automated(
+        client,
+        username=settings.username,
+        password=settings.password,
+        headless=settings.headless,
+        timeout_secs=settings.timeout_secs,
+    )
+
+
+def _login_limit_error(limit: int) -> OnleiheAuthError:
+    return OnleiheAuthError(
+        f"OIDC automated login failed after {limit} attempts. "
+        "Check your credentials and the availability of the library login service."
+    )
+
+
+def _refresh_session(client: OnleiheClient, config: AppConfig) -> None:
+    path = config.credentials.session_path or default_session_path(config.config_path)
+    client.session = load_session(path)
+    client.onleihe_id = client.session.onleihe_id or client.onleihe_id
+    client.library_id = client.session.library_id or client.library_id
+    client.refresh()
+
+
 def login(client: OnleiheClient, config: AppConfig) -> None:
     if config.credentials.auth_type == "open_id":
-        session_path = config.credentials.session_path or default_session_path(config.config_path)
         try:
-            client.session = load_session(session_path)
-            client.onleihe_id = client.session.onleihe_id or client.onleihe_id
-            client.library_id = client.session.library_id or client.library_id
-            client.refresh()
-            return
+            _refresh_session(client, config)
         except OnleiheAuthError:
-            if config.external_auth.auto_login:
-                logger.warning(
-                    "OIDC session invalid or expired; attempting automated login."
-                )
-                new_session = external_login_automated(
-                    client,
-                    username=config.external_auth.username,
-                    password=config.external_auth.password,
-                    headless=config.external_auth.headless,
-                    timeout_secs=config.external_auth.timeout_secs,
-                )
-                return
-            raise
+            if not config.external_auth.auto_login:
+                raise
+            _automatic_login(client, config)
+        return
     client.login(
         config.credentials.username,
         config.credentials.password,
@@ -513,30 +527,26 @@ def recover_authentication(
     )
     attempts = login_attempts
     while attempts < max_attempts:
-        attempts += 1
         try:
-            external_login_automated(
-                client,
-                username=config.external_auth.username,
-                password=config.external_auth.password,
-                headless=config.external_auth.headless,
-                timeout_secs=config.external_auth.timeout_secs,
-            )
-            logger.info("Onleihe OIDC login recovered; retrying the poll cycle.")
-            return attempts
-        except OnleiheAuthError:
+            _automatic_login(client, config)
+        except OnleiheAPIError as exc:
+            if suspend_if_maintenance_active(
+                client, config.general.poll_interval_secs, failed_operation=failed_operation
+            ):
+                continue
+            if not isinstance(exc, OnleiheAuthError):
+                raise
+            attempts += 1
             logger.error(
                 "Automated OIDC login failed during %s (attempt %d/%d)",
                 failed_operation,
                 attempts,
                 max_attempts,
             )
-            continue
-    raise OnleiheAuthError(
-        f"OIDC automated login failed after {max_attempts} attempts. "
-        "Your credentials may be invalid or the library's login service may be unavailable. "
-        "Check your configuration and try again."
-    ) from None
+        else:
+            logger.info("Onleihe OIDC login recovered; retrying the poll cycle.")
+            return attempts + 1
+    raise _login_limit_error(max_attempts) from None
 
 
 def media_from_item(
@@ -1348,11 +1358,19 @@ def initialize_onleihe_session(
     lendings_enabled: bool,
     lendings_interval_secs: float,
 ) -> float | None:
-    max_attempts = config.external_auth.max_login_attempts
+    automatic = config.external_auth.auto_login and config.credentials.auth_type == "open_id"
     login_attempts = 0
+    authenticated = False
     while True:
         try:
-            login(client, config)
+            if not authenticated:
+                # The watcher uses the same retry budget for refresh failure
+                # and authentication failures while priming its caches.
+                if automatic:
+                    _refresh_session(client, config)
+                else:
+                    login(client, config)
+                authenticated = True
             if config.general.watch_product_ids:
                 config.general.watch_product_ids = normalize_product_watch_ids(
                     client,
@@ -1370,6 +1388,8 @@ def initialize_onleihe_session(
                     seed_only=True,
                 )
             except OnleiheAPIError as exc:
+                if automatic and isinstance(exc, OnleiheAuthError):
+                    raise
                 seeded = 0
                 if suspend_if_maintenance_active(
                     client,
@@ -1384,26 +1404,19 @@ def initialize_onleihe_session(
             logger.info("Primed my-media cache with %d items.", seeded)
             return time.monotonic() + lendings_interval_secs
         except OnleiheAuthError:
-            if config.credentials.auth_type != "open_id" or not config.external_auth.auto_login:
+            if not automatic:
+                if suspend_if_maintenance_active(
+                    client, config.general.poll_interval_secs, failed_operation="Onleihe startup"
+                ):
+                    continue
                 raise
-            if suspend_if_maintenance_active(
-                client,
-                config.general.poll_interval_secs,
-                failed_operation="Onleihe startup",
-            ):
-                continue
-            login_attempts += 1
-            if login_attempts >= max_attempts:
-                raise OnleiheAuthError(
-                    f"OIDC automated login failed after {max_attempts} attempts. "
-                    "Your credentials may be invalid or the library's login service may be unavailable. "
-                    "Check your configuration and try again."
-                ) from None
-            logger.warning(
-                "OIDC automated login failed (attempt %d/%d); retrying...",
-                login_attempts,
-                max_attempts,
+            attempts = recover_authentication(
+                client, config, failed_operation="startup", login_attempts=login_attempts
             )
+            if attempts is None:
+                raise
+            login_attempts = attempts
+            authenticated = True
         except OnleiheAPIError:
             if suspend_if_maintenance_active(
                 client,
@@ -1696,9 +1709,9 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         with create_onleihe_client(config) as client:
             login_flow = external_login_browser if args.login_browser else external_login_manual
+            # login_open_id persists the session via the client callback.
             session = login_flow(client)
             session_path = config.credentials.session_path or default_session_path(config.config_path)
-            save_session(session_path, session)
             if session.expires_at:
                 logger.info(
                     "Onleihe access token expires in approximately %d minutes; refresh is automatic.",

@@ -1,9 +1,7 @@
 import pytest
-import sys
-import os
 
 
-def pytest_addoption(parser):
+def pytest_addoption(parser: pytest.Parser) -> None:
     parser.addoption(
         "--run-browser",
         action="store_true",
@@ -24,11 +22,7 @@ def pytest_addoption(parser):
     )
 
 
-def pytest_configure(config):
-    pass
-
-
-def pytest_runtest_setup(item):
+def pytest_runtest_setup(item: pytest.Item) -> None:
     marker_names = {m.name for m in item.iter_markers()}
 
     if "browser" in marker_names:

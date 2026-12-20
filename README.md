@@ -76,42 +76,48 @@ The first-start wizard (or `onleiharr --init-config`) guides you through adding 
 ### External library login (OpenID)
 Libraries such as Münchner Stadtbibliothek redirect authentication to their own identity provider. The wizard detects this through the Onleihe v3 API and prints an authorization URL. Open that URL on a local workstation, disable JavaScript for the login tab so the Onleihe web app cannot consume the one-time code, then paste the complete redirected URL into the SSH terminal. Onleiharr stores only the resulting Onleihe session in a private `session.json`; the library credentials are not written to the config.
 
-No browser is required on the Onleiharr server. As an optional convenience on desktop installations, `onleiharr --login --login-browser` can manage a local Chromium/Chrome window:
+For manual login, the server needs no browser. To open a local browser with
+`onleiharr --login --login-browser`, install Playwright in the same environment
+as Onleiharr. Both browser modes prefer system Chromium or Chrome. If neither
+is installed, use Playwright's Chromium.
 
 ```sh
 pipx inject onleiharr playwright
-# Arch Linux: sudo pacman -S chromium
+# Install the managed browser as the user running Onleiharr, if needed.
+"$(pipx environment --value PIPX_LOCAL_VENVS)/onleiharr/bin/python" -m playwright install chromium
 ```
 
-#### Automated browser login (auto_login)
-For unattended deployments, Onleiharr can automate the browser-based login using credentials stored in the config. Configure the `[external_auth]` section:
+#### Optional automatic login for Münchner Stadtbibliothek
+
+Automatic login is disabled by default. It currently supports only the Munich
+provider at `https://ssl.muenchen.de`. Start with a working OpenID configuration
+and the browser setup above. Add the following section to your TOML file.
 
 ```toml
 [external_auth]
 auto_login = true
-username = "your-library-username"
-password = "your-library-password"
 headless = true
 timeout_secs = 120.0
 max_login_attempts = 5
 ```
 
-- `auto_login = true` — enables automated login on session expiration.
-- `username` / `password` — your library credentials (not Onleihe credentials).
-- `headless = true` — runs the browser without a GUI (required for headless servers).
-- `timeout_secs` — maximum seconds to wait for the login flow to complete.
-- `max_login_attempts` — max retry attempts before giving up (default: 5).
+Supply your library credentials to the process as `ONLEIHARR_EXTERNAL_USERNAME`
+and `ONLEIHARR_EXTERNAL_PASSWORD`. Each overrides the corresponding optional
+`username` or `password` entry in `[external_auth]`. The wizard never saves
+these credentials. Restrict access to any file containing credentials.
+Set `headless = false` for a visible browser on a desktop.
 
-When the Onleihe session expires or is invalid, Onleiharr attempts automated login up to `max_login_attempts` times. Each failure logs:
+Onleiharr first tries to refresh the saved session. A missing or expired
+session can trigger a browser login. Each successful login or refresh updates
+the private session file. Explicit `--login` remains interactive.
 
-```
-WARNING: Onleihe authentication expired during watch poll; attempting automated OIDC login.
-ERROR: Automated OIDC login failed during watch poll (attempt 1/5): browser login failed
-```
-
-If all attempts fail, Onleiharr sends an Apprise notification with the exact `onleiharr --login -c ...` and systemd restart commands, then exits with an authentication error.
-
-The watcher refreshes the cached Onleihe session automatically and atomically persists every renewed token. If the session can no longer be refreshed, Onleiharr sends an Apprise notification containing the exact `onleiharr --login -c ...` and systemd restart commands, then exits with an authentication error.
+The watcher allows up to five automated login attempts at startup and up to
+five across all phases of an interrupted poll cycle. Set `max_login_attempts`
+to a positive integer to change this limit. Confirmed maintenance does not
+consume attempts. A complete poll resets the counter. If recovery is disabled
+or exhausted, the watcher exits with an authentication error and sends renewal
+instructions when notifications are configured. A manual download can attempt
+one automatic login.
 
 For UPA libraries, the watcher instead attempts one fresh login and immediately retries the interrupted poll cycle. If that login or the retried cycle fails authentication again, Onleiharr exits with an authentication error so a user systemd unit can apply its `Restart=on-failure` policy. A successful full poll cycle resets this one-attempt recovery allowance.
 
@@ -181,7 +187,7 @@ download_permissions = "0644"
 # max_login_attempts = 5
 ```
 
-For an external-login library, the wizard writes `auth_type = "open_id"` and `session_path = "session.json"` instead of `username` and `password`. Enable `[external_auth]` with `auto_login = true` and your library credentials to allow unattended automated browser login on session expiration.
+For an external-login library, the wizard writes `auth_type = "open_id"` and `session_path = "session.json"` instead of `username` and `password`. For Munich, see the optional automatic login setup above.
 
 Behavior:
 - `watch_product_ids` are direct product or series watches and do not use keyword filtering.
@@ -194,6 +200,7 @@ Behavior:
 
 Environment overrides:
 - `ONLEIHARR_CONFIG`
+- `ONLEIHARR_EXTERNAL_USERNAME`, `ONLEIHARR_EXTERNAL_PASSWORD` (optional Munich login)
 - `ONLEIHARR_USERNAME`, `ONLEIHARR_PASSWORD`, `ONLEIHARR_HOST`
 - `ONLEIHARR_ONLEIHE_NAME`, `ONLEIHARR_ONLEIHE_ID`
 - `ONLEIHARR_LIBRARY_NAME`, `ONLEIHARR_LIBRARY_ID`
@@ -252,8 +259,19 @@ build context and image layers.
 ## Development
 - Smoke: `python -m py_compile onleiharr/*.py onleiharr/_vendor/onleihe/*.py main.py`
 - Install test and build tools in a virtual environment with `python -m pip install -e '.[test]' build twine`.
-- Run the CI tests with `python -m pytest -m 'not private_live and not invasive_live'`.
+- Run the CI tests with `python -m pytest -m 'not browser and not private_live and not invasive_live'`.
 - Build in a clean checkout with `python -m build` and check both distributions with `python -m twine check --strict dist/*`.
+
+### Local browser tests
+
+The separate browser job uses Python 3.14 and dummy credentials with a local
+HTTP server. In a virtual environment, run the following commands.
+
+```sh
+python -m pip install -e '.[test,external-auth]'
+python -m playwright install chromium
+python -m pytest --run-browser -m 'browser and not private_live and not invasive_live'
+```
 
 ### Test a CI build
 

@@ -1,11 +1,11 @@
 from __future__ import annotations
 
 import io
-import logging
 import sys
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import onleiharr.cli as cli
 import pytest
@@ -31,7 +31,7 @@ from onleiharr.cli import (
     notify,
     process_my_media_downloads,
 )
-from onleiharr.config import NotificationConfig, WatchCategory
+from onleiharr.config import AppConfig, ExternalAuthConfig, NotificationConfig, WatchCategory
 
 
 class TtyStringIO(io.StringIO):
@@ -559,7 +559,7 @@ def test_run_loop_checks_maintenance_after_poll_error_and_retries(monkeypatch):
         ),
         notification=SimpleNamespace(test_notification=False),
         gourou=SimpleNamespace(lendings_poll_interval_secs=0.0),
-        external_auth=SimpleNamespace(auto_login=False, headless=True, timeout_secs=120.0, username=None, password=None, max_login_attempts=5),
+        external_auth=ExternalAuthConfig(),
     )
 
     monkeypatch.setattr(cli, "build_apprise", lambda config: None)
@@ -608,7 +608,7 @@ def test_run_loop_retries_startup_error_during_maintenance(monkeypatch):
         ),
         notification=SimpleNamespace(test_notification=False),
         gourou=SimpleNamespace(lendings_poll_interval_secs=0.0),
-        external_auth=SimpleNamespace(auto_login=False, headless=True, timeout_secs=120.0, username=None, password=None, max_login_attempts=5),
+        external_auth=ExternalAuthConfig(),
     )
 
     monkeypatch.setattr(cli, "build_apprise", lambda config: None)
@@ -657,7 +657,7 @@ def test_run_loop_recovers_upa_authentication_once(monkeypatch):
         ),
         notification=SimpleNamespace(test_notification=False),
         gourou=SimpleNamespace(lendings_poll_interval_secs=0.0),
-        external_auth=SimpleNamespace(auto_login=False, headless=True, timeout_secs=120.0, username=None, password=None, max_login_attempts=5),
+        external_auth=ExternalAuthConfig(),
     )
 
     monkeypatch.setattr(cli, "build_apprise", lambda config: None)
@@ -697,7 +697,7 @@ def test_run_loop_upa_exits_after_one_recovery_attempt(monkeypatch):
         ),
         notification=SimpleNamespace(test_notification=False),
         gourou=SimpleNamespace(lendings_poll_interval_secs=0.0),
-        external_auth=SimpleNamespace(auto_login=False, headless=True, timeout_secs=120.0, username=None, password=None, max_login_attempts=99),
+        external_auth=ExternalAuthConfig(max_login_attempts=99),
     )
 
     monkeypatch.setattr(cli, "build_apprise", lambda config: None)
@@ -740,7 +740,7 @@ def test_run_loop_resets_auth_recovery_after_successful_cycle(monkeypatch):
         ),
         notification=SimpleNamespace(test_notification=False),
         gourou=SimpleNamespace(lendings_poll_interval_secs=0.0),
-        external_auth=SimpleNamespace(auto_login=False, headless=True, timeout_secs=120.0, username=None, password=None, max_login_attempts=5),
+        external_auth=ExternalAuthConfig(),
     )
 
     monkeypatch.setattr(cli, "build_apprise", lambda config: None)
@@ -790,7 +790,7 @@ def test_run_loop_propagates_failed_upa_relogin(monkeypatch):
         ),
         notification=SimpleNamespace(test_notification=False),
         gourou=SimpleNamespace(lendings_poll_interval_secs=0.0),
-        external_auth=SimpleNamespace(auto_login=False, headless=True, timeout_secs=120.0, username=None, password=None, max_login_attempts=5),
+        external_auth=ExternalAuthConfig(),
     )
 
     monkeypatch.setattr(cli, "build_apprise", lambda config: None)
@@ -838,7 +838,7 @@ def test_run_loop_keeps_open_id_manual_recovery(monkeypatch):
         ),
         notification=SimpleNamespace(test_notification=False),
         gourou=SimpleNamespace(lendings_poll_interval_secs=0.0),
-        external_auth=SimpleNamespace(auto_login=False, headless=True, timeout_secs=120.0, username=None, password=None, max_login_attempts=5),
+        external_auth=ExternalAuthConfig(),
     )
 
     monkeypatch.setattr(cli, "build_apprise", lambda config: None)
@@ -944,7 +944,7 @@ def test_run_loop_keeps_healthy_watches_active_and_primes_recovered_watch(monkey
         ),
         notification=SimpleNamespace(test_notification=False),
         gourou=SimpleNamespace(lendings_poll_interval_secs=0.0),
-        external_auth=SimpleNamespace(auto_login=False, headless=True, timeout_secs=120.0, username=None, password=None, max_login_attempts=5),
+        external_auth=ExternalAuthConfig(),
     )
     monkeypatch.setattr(cli, "build_apprise", lambda config: None)
     monkeypatch.setattr(cli, "create_onleihe_client", lambda config: client)
@@ -1012,7 +1012,7 @@ def test_run_loop_retries_transient_media_handling_error(monkeypatch):
         ),
         notification=SimpleNamespace(test_notification=False),
         gourou=SimpleNamespace(lendings_poll_interval_secs=0.0),
-        external_auth=SimpleNamespace(auto_login=False, headless=True, timeout_secs=120.0, username=None, password=None, max_login_attempts=5),
+        external_auth=ExternalAuthConfig(),
     )
     monkeypatch.setattr(cli, "build_apprise", lambda config: None)
     monkeypatch.setattr(cli, "create_onleihe_client", lambda config: client)
@@ -1086,7 +1086,7 @@ def test_run_loop_retries_notification_without_repeating_lend(monkeypatch):
         ),
         notification=SimpleNamespace(test_notification=False),
         gourou=SimpleNamespace(lendings_poll_interval_secs=0.0),
-        external_auth=SimpleNamespace(auto_login=False, headless=True, timeout_secs=120.0, username=None, password=None, max_login_attempts=5),
+        external_auth=ExternalAuthConfig(),
     )
     monkeypatch.setattr(cli, "build_apprise", lambda config: object())
     monkeypatch.setattr(cli, "create_onleihe_client", lambda config: client)
@@ -1811,1288 +1811,309 @@ def test_download_reports_failed_return_and_keeps_failed_status(tmp_path, monkey
     assert cli.run_download_command(_download_config(tmp_path), product.product_id) == 1
 
 
-def test_login_openid_valid_session_refresh_succeeds_without_browser(monkeypatch):
-    from onleiharr._vendor.onleihe import SessionState
-    from onleiharr.cli import login as cli_login
-
-    class Client:
-        onleihe_id = None
-        library_id = None
-        session = None
-        session_callback = None
-
-        def refresh(self):
-            pass
-
-    client = Client()
-
-    config = SimpleNamespace(
-        credentials=SimpleNamespace(auth_type="open_id", session_path=None),
-        external_auth=SimpleNamespace(auto_login=True, headless=True, timeout_secs=120.0, username="u", password="p", max_login_attempts=5),
-        config_path=Path("/tmp/test.toml"),
-    )
-
-    session_path = Path("/tmp/test_session.json")
-    monkeypatch.setattr(cli, "default_session_path", lambda config_path: session_path)
-    monkeypatch.setattr(cli, "load_session", lambda path: SessionState(access_token="existing", refresh_token="refresh", user_id="uid", profile_id="pid", library_id="lid", onleihe_id="oid"))
-
-    cli_login(client, config)
-
-    assert client.onleihe_id == "oid"
-    assert client.library_id == "lid"
-
-
-def test_login_openid_missing_session_triggers_auto_login(monkeypatch):
-    from onleiharr._vendor.onleihe import OnleiheAuthError, SessionState
-    from onleiharr.cli import login as cli_login
-
-    client = SimpleNamespace(
-        onleihe_id=None,
-        library_id=None,
-        session=None,
-        session_callback=None,
-    )
-
-    config = SimpleNamespace(
-        credentials=SimpleNamespace(auth_type="open_id", session_path=None),
-        external_auth=SimpleNamespace(auto_login=True, headless=True, timeout_secs=120.0, username="extuser", password="extpass", max_login_attempts=5),
-        config_path=Path("/tmp/test.toml"),
-    )
-
-    session_path = Path("/tmp/test_session_missing.json")
-
-    monkeypatch.setattr(cli, "default_session_path", lambda config_path: session_path)
-    monkeypatch.setattr(cli, "load_session", lambda path: (_ for _ in ()).throw(OnleiheAuthError("session not found")))
-
-    auto_login_calls = []
-
-    def fake_external_login_automated(client, *, username, password, headless, timeout_secs):
-        auto_login_calls.append({
-            "username": username,
-            "password": password,
-            "headless": headless,
-            "timeout_secs": timeout_secs,
-        })
-        client.session = SessionState(access_token="new", refresh_token="newrefresh", user_id="uid", profile_id="pid", library_id="lid", onleihe_id="oid")
-        client.onleihe_id = "oid"
-        client.library_id = "lid"
-        return client.session
-
-    monkeypatch.setattr(cli, "external_login_automated", fake_external_login_automated)
-
-    def fake_save_session(path, session):
-        pass
-
-    monkeypatch.setattr(cli, "save_session", fake_save_session)
-
-    cli_login(client, config)
-
-    assert client.onleihe_id == "oid"
-    assert client.library_id == "lid"
-    assert len(auto_login_calls) == 1
-    assert auto_login_calls[0]["username"] == "extuser"
-    assert auto_login_calls[0]["password"] == "extpass"
-    assert auto_login_calls[0]["headless"] is True
-    assert auto_login_calls[0]["timeout_secs"] == 120.0
-
-
-def test_login_openid_disabled_auto_login_preserves_error(monkeypatch):
-    from onleiharr._vendor.onleihe import OnleiheAuthError
-    from onleiharr.cli import login as cli_login
-
-    client = SimpleNamespace(
-        onleihe_id=None,
-        library_id=None,
-        session=None,
-        session_callback=None,
-    )
-
-    config = SimpleNamespace(
-        credentials=SimpleNamespace(auth_type="open_id", session_path=None),
-        external_auth=SimpleNamespace(auto_login=False, headless=True, timeout_secs=120.0, username=None, password=None, max_login_attempts=5),
-        config_path=Path("/tmp/test.toml"),
-    )
-
-    session_path = Path("/tmp/test_session_missing.json")
-
-    monkeypatch.setattr(cli, "default_session_path", lambda config_path: session_path)
-    monkeypatch.setattr(cli, "load_session", lambda path: (_ for _ in ()).throw(OnleiheAuthError("session not found")))
-
-    with pytest.raises(OnleiheAuthError, match="session not found"):
-        cli_login(client, config)
-
-
-def test_login_openid_auto_login_failure_preserves_original_error(monkeypatch):
-    from onleiharr._vendor.onleihe import OnleiheAuthError
-    from onleiharr.cli import login as cli_login
-
-    client = SimpleNamespace(
-        onleihe_id=None,
-        library_id=None,
-        session=None,
-        session_callback=None,
-    )
-
-    config = SimpleNamespace(
-        credentials=SimpleNamespace(auth_type="open_id", session_path=None),
-        external_auth=SimpleNamespace(auto_login=True, headless=True, timeout_secs=120.0, username="extuser", password="extpass", max_login_attempts=5),
-        config_path=Path("/tmp/test.toml"),
-    )
-
-    session_path = Path("/tmp/test_session_missing.json")
-
-    monkeypatch.setattr(cli, "default_session_path", lambda config_path: session_path)
-    monkeypatch.setattr(cli, "load_session", lambda path: (_ for _ in ()).throw(OnleiheAuthError("session not found")))
-
-    def fake_external_login_automated(client, *, username, password, headless, timeout_secs):
-        raise OnleiheAuthError("browser login failed")
-
-    monkeypatch.setattr(cli, "external_login_automated", fake_external_login_automated)
-
-    with pytest.raises(OnleiheAuthError, match="browser login failed"):
-        cli_login(client, config)
-
-
-def test_login_openid_corrupt_session_triggers_auto_login(monkeypatch):
-    from onleiharr._vendor.onleihe import OnleiheAuthError, SessionState
-    from onleiharr.cli import login as cli_login
-
-    client = SimpleNamespace(
-        onleihe_id=None,
-        library_id=None,
-        session=None,
-        session_callback=None,
-    )
-
-    config = SimpleNamespace(
-        credentials=SimpleNamespace(auth_type="open_id", session_path=None),
-        external_auth=SimpleNamespace(auto_login=True, headless=True, timeout_secs=120.0, username="extuser", password="extpass", max_login_attempts=5),
-        config_path=Path("/tmp/test.toml"),
-    )
-
-    session_path = Path("/tmp/test_session_corrupt.json")
-
-    monkeypatch.setattr(cli, "default_session_path", lambda config_path: session_path)
-    monkeypatch.setattr(cli, "load_session", lambda path: (_ for _ in ()).throw(OnleiheAuthError("invalid JSON")))
-
-    auto_login_calls = []
-
-    def fake_external_login_automated(client, *, username, password, headless, timeout_secs):
-        auto_login_calls.append(True)
-        client.session = SessionState(access_token="new", refresh_token="newrefresh", user_id="uid", profile_id="pid", library_id="lid", onleihe_id="oid")
-        client.onleihe_id = "oid"
-        client.library_id = "lid"
-        return client.session
-
-    monkeypatch.setattr(cli, "external_login_automated", fake_external_login_automated)
-
-    def fake_save_session(path, session):
-        pass
-
-    monkeypatch.setattr(cli, "save_session", fake_save_session)
-
-    cli_login(client, config)
-
-    assert client.onleihe_id == "oid"
-    assert client.library_id == "lid"
-    assert len(auto_login_calls) == 1
-
-
-def test_login_openid_refresh_failure_triggers_auto_login(monkeypatch):
-    from onleiharr._vendor.onleihe import OnleiheAuthError, SessionState
-    from onleiharr.cli import login as cli_login
-
-    class Client:
-        onleihe_id = "existing-oid"
-        library_id = "existing-lid"
-        session = SessionState(access_token="stale", refresh_token="stale-refresh", user_id="uid", profile_id="pid", library_id="lid", onleihe_id="oid")
-        session_callback = None
-
-        def refresh(self):
-            raise OnleiheAuthError("refresh rejected", status_code=401)
-
-    client = Client()
-
-    config = SimpleNamespace(
-        credentials=SimpleNamespace(auth_type="open_id", session_path=None),
-        external_auth=SimpleNamespace(auto_login=True, headless=True, timeout_secs=120.0, username="extuser", password="extpass", max_login_attempts=5),
-        config_path=Path("/tmp/test.toml"),
-    )
-
-    session_path = Path("/tmp/test_session_refresh.json")
-
-    monkeypatch.setattr(cli, "default_session_path", lambda config_path: session_path)
-    monkeypatch.setattr(cli, "load_session", lambda path: client.session)
-
-    auto_login_calls = []
-
-    def fake_external_login_automated(client, *, username, password, headless, timeout_secs):
-        auto_login_calls.append(True)
-        client.session = SessionState(access_token="fresh", refresh_token="fresh-refresh", user_id="uid", profile_id="pid", library_id="new-lid", onleihe_id="new-oid")
-        client.onleihe_id = "new-oid"
-        client.library_id = "new-lid"
-        return client.session
-
-    monkeypatch.setattr(cli, "external_login_automated", fake_external_login_automated)
-
-    def fake_save_session(path, session):
-        pass
-
-    monkeypatch.setattr(cli, "save_session", fake_save_session)
-
-    cli_login(client, config)
-
-    assert client.onleihe_id == "new-oid"
-    assert client.library_id == "new-lid"
-    assert len(auto_login_calls) == 1
-
-
-def test_login_openid_run_loop_sends_manual_notification_after_auto_login_failure(monkeypatch):
-    from onleiharr._vendor.onleihe import OnleiheAuthError, SessionState
-    from onleiharr.cli import login as cli_login
-
-    class Client:
-        closed = False
-        onleihe_id = None
-        library_id = None
-        session = None
-        session_callback = None
-
-        def close(self):
-            self.closed = True
-
-        def maintenance_active(self):
-            return False
-
-    client = Client()
-
-    config = SimpleNamespace(
-        credentials=SimpleNamespace(auth_type="open_id", session_path=None),
-        general=SimpleNamespace(
-            poll_interval_secs=300.0,
-            watch_product_ids=[],
-            watch_categories=[],
-        ),
-        notification=SimpleNamespace(test_notification=False),
-        gourou=SimpleNamespace(lendings_poll_interval_secs=0.0),
-        external_auth=SimpleNamespace(auto_login=True, headless=True, timeout_secs=120.0, username="extuser", password="extpass", max_login_attempts=5),
-    )
-
-    monkeypatch.setattr(cli, "build_apprise", lambda config: None)
-    monkeypatch.setattr(cli, "create_onleihe_client", lambda config: client)
-    monkeypatch.setattr(cli, "build_gourou_client", lambda config: None)
-
-    def fake_login(client, config):
-        raise OnleiheAuthError("auto-login failed")
-
-    monkeypatch.setattr(cli, "login", fake_login)
-
-    notifications = []
-
-    def fake_fetch_all_watched_media(client, config, *, log_summary=False):
-        raise OnleiheAuthError("refresh rejected", status_code=401)
-
-    monkeypatch.setattr(cli, "fetch_all_watched_media", fake_fetch_all_watched_media)
-
-    monkeypatch.setattr(
-        cli,
-        "notify_external_auth_required",
-        lambda apobj, config: notifications.append(config),
-    )
-
-    with pytest.raises(OnleiheAuthError):
-        cli.run_loop(config, SimpleNamespace(test_notification=False, once=True))
-
-    assert notifications == [config]
-    assert client.closed is True
-
-
-def test_login_upa_unchanged(monkeypatch):
-    from onleiharr.cli import login as cli_login
-
-    class Client:
-        onleihe_id = None
-        library_id = None
-
-        def login(self, username, password, **kwargs):
-            login_args.append({"username": username, "password": password, "kwargs": kwargs})
-
-    client = Client()
-    login_args = []
-
-    config = SimpleNamespace(
-        credentials=SimpleNamespace(
-            auth_type="upa",
-            username="upauser",
-            password="upapass",
-            host="example.onleihe.de",
-            onleihe_name=None,
-            onleihe_id="onleihe-id",
-            library_name=None,
-            library_id="library-id",
-            session_path=None,
-        ),
-        external_auth=SimpleNamespace(auto_login=True, headless=True, timeout_secs=120.0, username="extuser", password="extpass", max_login_attempts=5),
-    )
-
-    cli_login(client, config)
-
-    assert len(login_args) == 1
-    assert login_args[0]["username"] == "upauser"
-    assert login_args[0]["password"] == "upapass"
-    assert login_args[0]["kwargs"]["onleihe_id"] == "onleihe-id"
-    assert login_args[0]["kwargs"]["library_id"] == "library-id"
-
-
-def test_recover_authentication_upa_first_failure_succeeds(monkeypatch):
-    from onleiharr.cli import recover_authentication
-
-    client = SimpleNamespace()
-    login_calls = []
-
-    def fake_login(client, config):
-        login_calls.append(True)
-
-    monkeypatch.setattr(cli, "login", fake_login)
-
-    config = SimpleNamespace(
-        credentials=SimpleNamespace(auth_type="upa"),
-        external_auth=SimpleNamespace(auto_login=False, headless=True, timeout_secs=120.0, username=None, password=None, max_login_attempts=5),
-    )
-
-    result = recover_authentication(
-        client,
-        config,
-        failed_operation="watch poll",
-        login_attempts=0,
-    )
-
-    assert result == 1
-    assert len(login_calls) == 1
-
-
-def test_recover_authentication_upa_second_failure_returns_none(monkeypatch):
-    from onleiharr.cli import recover_authentication
-
-    client = SimpleNamespace()
-    login_calls = []
-
-    def fake_login(client, config):
-        login_calls.append(True)
-
-    monkeypatch.setattr(cli, "login", fake_login)
-
-    config = SimpleNamespace(
-        credentials=SimpleNamespace(auth_type="upa"),
-        external_auth=SimpleNamespace(auto_login=False, headless=True, timeout_secs=120.0, username=None, password=None, max_login_attempts=5),
-    )
-
-    result = recover_authentication(
-        SimpleNamespace(session_callback=None),
-        config,
-        failed_operation="watch poll",
-        login_attempts=5,
-    )
-
-    assert result is None
-    assert len(login_calls) == 0
-
-
-def test_recover_authentication_upa_non_upa_returns_none(monkeypatch):
-    from onleiharr.cli import recover_authentication
-
-    config = SimpleNamespace(
-        credentials=SimpleNamespace(auth_type="open_id"),
-        external_auth=SimpleNamespace(auto_login=False, headless=True, timeout_secs=120.0, username=None, password=None, max_login_attempts=5),
-    )
-
-    result = recover_authentication(
-        SimpleNamespace(session_callback=None),
-        config,
-        failed_operation="watch poll",
-        login_attempts=0,
-    )
-
-    assert result is None
-
-
-def test_recover_authentication_oidc_auto_login_enabled(monkeypatch):
-    from onleiharr._vendor.onleihe import SessionState
-    from onleiharr.cli import recover_authentication
-
-    client = SimpleNamespace(session_callback=None)
-    auto_login_calls = []
-
-    def fake_external_login_automated(client, *, username, password, headless, timeout_secs):
-        auto_login_calls.append({
-            "username": username,
-            "password": password,
-            "headless": headless,
-            "timeout_secs": timeout_secs,
-        })
-        client.session = SessionState(access_token="new", refresh_token="newrefresh", user_id="uid", profile_id="pid", library_id="lid", onleihe_id="oid")
-        client.onleihe_id = "oid"
-        client.library_id = "lid"
-        return client.session
-
-    monkeypatch.setattr(cli, "external_login_automated", fake_external_login_automated)
-
-    config = SimpleNamespace(
-        credentials=SimpleNamespace(auth_type="open_id"),
-        external_auth=SimpleNamespace(auto_login=True, headless=False, timeout_secs=60.0, username="extuser", password="extpass", max_login_attempts=5),
-    )
-
-    result = recover_authentication(
-        client,
-        config,
-        failed_operation="watch poll",
-        login_attempts=0,
-    )
-
-    assert result == 1
-    assert len(auto_login_calls) == 1
-    assert auto_login_calls[0]["username"] == "extuser"
-    assert auto_login_calls[0]["password"] == "extpass"
-    assert auto_login_calls[0]["headless"] is False
-    assert auto_login_calls[0]["timeout_secs"] == 60.0
-
-
-def test_recover_authentication_oidc_auto_login_disabled_returns_none(monkeypatch):
-    from onleiharr.cli import recover_authentication
-
-    config = SimpleNamespace(
-        credentials=SimpleNamespace(auth_type="open_id"),
-        external_auth=SimpleNamespace(auto_login=False, headless=True, timeout_secs=120.0, username=None, password=None, max_login_attempts=5),
-    )
-
-    result = recover_authentication(
-        SimpleNamespace(),
-        config,
-        failed_operation="watch poll",
-        login_attempts=0,
-    )
-
-    assert result is None
-
-
-def test_recover_authentication_oidc_max_attempts_raises(monkeypatch):
-    from onleiharr._vendor.onleihe import OnleiheAuthError
-    from onleiharr.cli import recover_authentication
-
-    auto_login_calls = []
-
-    def fake_external_login_automated(client, *, username, password, headless, timeout_secs):
-        auto_login_calls.append(True)
-        return SessionState(access_token="new", refresh_token="newrefresh", user_id="uid", profile_id="pid", library_id="lid", onleihe_id="oid")
-
-    monkeypatch.setattr(cli, "external_login_automated", fake_external_login_automated)
-
-    config = SimpleNamespace(
-        credentials=SimpleNamespace(auth_type="open_id"),
-        external_auth=SimpleNamespace(auto_login=True, headless=True, timeout_secs=120.0, username="extuser", password="extpass", max_login_attempts=5),
-    )
-
-    with pytest.raises(OnleiheAuthError, match="OIDC automated login failed after 5 attempts"):
-        recover_authentication(
-            SimpleNamespace(),
-            config,
-            failed_operation="watch poll",
-            login_attempts=5,
-        )
-
-    assert len(auto_login_calls) == 0
-
-
-def test_run_loop_oidc_auto_login_recovery_on_watch_poll(monkeypatch):
-    class EndTestLoop(Exception):
-        pass
-
-    class Client:
-        closed = False
-        onleihe_id = None
-        library_id = None
-        session = None
-        session_callback = None
-
-        def close(self):
-            self.closed = True
-
-        def maintenance_active(self):
-            return False
-
-    client = Client()
-    auto_login_calls = []
-
-    from onleiharr._vendor.onleihe import SessionState
-
-    def fake_external_login_automated(client, *, username, password, headless, timeout_secs):
-        auto_login_calls.append(True)
-        return SessionState(access_token="new", refresh_token="newrefresh", user_id="uid", profile_id="pid", library_id="lid", onleihe_id="oid")
-
-    monkeypatch.setattr(cli, "external_login_automated", fake_external_login_automated)
-
-    config = SimpleNamespace(
-        credentials=SimpleNamespace(auth_type="open_id", session_path=None),
-        general=SimpleNamespace(
-            poll_interval_secs=300.0,
-            watch_product_ids=[],
-            watch_categories=[],
-        ),
-        notification=SimpleNamespace(test_notification=False),
-        gourou=SimpleNamespace(lendings_poll_interval_secs=0.0),
-        external_auth=SimpleNamespace(auto_login=True, headless=True, timeout_secs=120.0, username="extuser", password="extpass", max_login_attempts=5),
-        config_path=Path("/tmp/test.toml"),
-    )
-
-    monkeypatch.setattr(cli, "build_apprise", lambda config: None)
-    monkeypatch.setattr(cli, "create_onleihe_client", lambda config: client)
-    monkeypatch.setattr(cli, "build_gourou_client", lambda config: None)
-    monkeypatch.setattr(cli, "login", lambda client, config: None)
-    monkeypatch.setattr(
-        cli,
-        "time",
-        SimpleNamespace(monotonic=lambda: 0.0, sleep=lambda secs: None),
-    )
-
-    fetch_calls = []
-
-    def fake_fetch_all_watched_media(client, config, *, log_summary=False):
-        fetch_calls.append(True)
-        if len(fetch_calls) == 1:
-            from onleiharr._vendor.onleihe import OnleiheAuthError
-            raise OnleiheAuthError("refresh rejected", status_code=401)
-        if len(fetch_calls) >= 3:
-            raise EndTestLoop
-        return cli.WatchPollResult(media=[])
-
-    monkeypatch.setattr(cli, "fetch_all_watched_media", fake_fetch_all_watched_media)
-
-    with pytest.raises(EndTestLoop):
-        cli.run_loop(config, SimpleNamespace(test_notification=False, once=False))
-
-    assert len(auto_login_calls) == 1
-    assert len(fetch_calls) == 3
-    assert client.closed is True
-
-
-def test_run_loop_oidc_auto_login_second_auth_failure_exits(monkeypatch):
-    from onleiharr._vendor.onleihe import OnleiheAuthError, SessionState
-
-    class Client:
-        closed = False
-        session_callback = None
-
-        def close(self):
-            self.closed = True
-
-        def maintenance_active(self):
-            return False
-
-    client = Client()
-
-    def fake_external_login_automated(client, *, username, password, headless, timeout_secs):
-        return SessionState(access_token="new", refresh_token="newrefresh", user_id="uid", profile_id="pid", library_id="lid", onleihe_id="oid")
-
-    monkeypatch.setattr(cli, "external_login_automated", fake_external_login_automated)
-
-    config = SimpleNamespace(
-        credentials=SimpleNamespace(auth_type="open_id", session_path=None),
-        general=SimpleNamespace(
-            poll_interval_secs=300.0,
-            watch_product_ids=[],
-            watch_categories=[],
-        ),
-        notification=SimpleNamespace(test_notification=False),
-        gourou=SimpleNamespace(lendings_poll_interval_secs=0.0),
-        external_auth=SimpleNamespace(auto_login=True, headless=True, timeout_secs=120.0, username="extuser", password="extpass", max_login_attempts=5),
-        config_path=Path("/tmp/test.toml"),
-    )
-
-    monkeypatch.setattr(cli, "build_apprise", lambda config: None)
-    monkeypatch.setattr(cli, "create_onleihe_client", lambda config: client)
-    monkeypatch.setattr(cli, "build_gourou_client", lambda config: None)
-    monkeypatch.setattr(cli, "login", lambda client, config: None)
-
-    def fake_fetch_all_watched_media(client, config, *, log_summary=False):
-        raise OnleiheAuthError("refresh rejected", status_code=401)
-
-    monkeypatch.setattr(cli, "fetch_all_watched_media", fake_fetch_all_watched_media)
-
-    with pytest.raises(OnleiheAuthError):
-        cli.run_loop(config, SimpleNamespace(test_notification=False, once=True))
-
-    assert client.closed is True
-
-
-def test_run_loop_oidc_auto_login_disabled_preserves_manual_recovery(monkeypatch):
-    from onleiharr._vendor.onleihe import OnleiheAuthError, SessionState
-
-    class Client:
-        closed = False
-        session_callback = None
-
-        def close(self):
-            self.closed = True
-
-        def maintenance_active(self):
-            return False
-
-    client = Client()
-    notifications = []
-
-    config = SimpleNamespace(
-        credentials=SimpleNamespace(auth_type="open_id", session_path=None),
-        general=SimpleNamespace(
-            poll_interval_secs=300.0,
-            watch_product_ids=[],
-            watch_categories=[],
-        ),
-        notification=SimpleNamespace(test_notification=False),
-        gourou=SimpleNamespace(lendings_poll_interval_secs=0.0),
-        external_auth=SimpleNamespace(auto_login=False, headless=True, timeout_secs=120.0, username=None, password=None, max_login_attempts=5),
-        config_path=Path("/tmp/test.toml"),
-    )
-
-    monkeypatch.setattr(cli, "build_apprise", lambda config: None)
-    monkeypatch.setattr(cli, "create_onleihe_client", lambda config: client)
-    monkeypatch.setattr(cli, "build_gourou_client", lambda config: None)
-    monkeypatch.setattr(cli, "login", lambda client, config: None)
-
-    def fake_fetch_all_watched_media(client, config, *, log_summary=False):
-        raise OnleiheAuthError("refresh rejected", status_code=401)
-
-    monkeypatch.setattr(cli, "fetch_all_watched_media", fake_fetch_all_watched_media)
-
-    monkeypatch.setattr(
-        cli,
-        "notify_external_auth_required",
-        lambda apobj, config: notifications.append(config),
-    )
-
-    with pytest.raises(OnleiheAuthError):
-        cli.run_loop(config, SimpleNamespace(test_notification=False, once=True))
-
-    assert notifications == [config]
-    assert client.closed is True
-
-
-def test_run_loop_oidc_auto_login_reset_after_successful_cycle(monkeypatch):
-    class EndTestLoop(Exception):
-        pass
-
-    from onleiharr._vendor.onleihe import OnleiheAuthError, SessionState
-
-    class Client:
-        closed = False
-        session_callback = None
-
-        def close(self):
-            self.closed = True
-
-        def maintenance_active(self):
-            return False
-
-    client = Client()
-    auto_login_calls = []
-
-    def fake_external_login_automated(client, *, username, password, headless, timeout_secs):
-        auto_login_calls.append(True)
-        return SessionState(access_token="new", refresh_token="newrefresh", user_id="uid", profile_id="pid", library_id="lid", onleihe_id="oid")
-
-    monkeypatch.setattr(cli, "external_login_automated", fake_external_login_automated)
-
-    fetch_results = iter(["auth", "success", "auth", "success"])
-
-    config = SimpleNamespace(
-        credentials=SimpleNamespace(auth_type="open_id", session_path=None),
-        general=SimpleNamespace(
-            poll_interval_secs=300.0,
-            watch_product_ids=[],
-            watch_categories=[],
-        ),
-        notification=SimpleNamespace(test_notification=False),
-        gourou=SimpleNamespace(lendings_poll_interval_secs=0.0),
-        external_auth=SimpleNamespace(auto_login=True, headless=True, timeout_secs=120.0, username="extuser", password="extpass", max_login_attempts=5),
-        config_path=Path("/tmp/test.toml"),
-    )
-
-    monkeypatch.setattr(cli, "build_apprise", lambda config: None)
-    monkeypatch.setattr(cli, "create_onleihe_client", lambda config: client)
-    monkeypatch.setattr(cli, "build_gourou_client", lambda config: None)
-    monkeypatch.setattr(cli, "login", lambda client, config: None)
-    monkeypatch.setattr(
-        cli,
-        "time",
-        SimpleNamespace(monotonic=lambda: 0.0, sleep=lambda secs: None),
-    )
-
-    def fake_fetch_all_watched_media(client, config, *, log_summary=False):
-        try:
-            result = next(fetch_results)
-        except StopIteration:
-            raise EndTestLoop from None
-        if result == "auth":
-            raise OnleiheAuthError("refresh rejected", status_code=401)
-        return cli.WatchPollResult(media=[])
-
-    monkeypatch.setattr(cli, "fetch_all_watched_media", fake_fetch_all_watched_media)
-
-    with pytest.raises(EndTestLoop):
-        cli.run_loop(config, SimpleNamespace(test_notification=False, once=False))
-
-    assert len(auto_login_calls) == 2
-
-
-def test_recover_authentication_oidc_browser_failure_propagates(monkeypatch):
-    from onleiharr._vendor.onleihe import OnleiheAuthError, SessionState
-    from onleiharr.cli import recover_authentication
-
-    def fake_external_login_automated(client, *, username, password, headless, timeout_secs):
-        raise OnleiheAuthError("browser login failed")
-
-    monkeypatch.setattr(cli, "external_login_automated", fake_external_login_automated)
-
-    config = SimpleNamespace(
-        credentials=SimpleNamespace(auth_type="open_id"),
-        external_auth=SimpleNamespace(auto_login=True, headless=True, timeout_secs=120.0, username="extuser", password="extpass", max_login_attempts=5),
-    )
-
-    with pytest.raises(OnleiheAuthError, match="browser login failed"):
-        recover_authentication(
-            SimpleNamespace(),
-            config,
-            failed_operation="watch poll",
-            recovery_already_attempted=False,
-        )
-
-
-def test_recover_authentication_oidc_max_login_attempts_exceeded(monkeypatch):
-    from onleiharr._vendor.onleihe import OnleiheAuthError
-    from onleiharr.cli import recover_authentication
-
-    def fake_external_login_automated(client, *, username, password, headless, timeout_secs):
-        raise OnleiheAuthError("browser login failed")
-
-    monkeypatch.setattr(cli, "external_login_automated", fake_external_login_automated)
-
-    config = SimpleNamespace(
-        credentials=SimpleNamespace(auth_type="open_id"),
-        external_auth=SimpleNamespace(auto_login=True, headless=True, timeout_secs=120.0, username="extuser", password="extpass", max_login_attempts=5),
-    )
-
-    with pytest.raises(OnleiheAuthError, match="OIDC automated login failed after 5 attempts"):
-        recover_authentication(
-            SimpleNamespace(),
-            config,
-            failed_operation="watch poll",
-            login_attempts=5,
-        )
-
-
-def test_recover_authentication_oidc_max_login_attempts_succeeds_before_limit(monkeypatch):
-    from onleiharr._vendor.onleihe import SessionState
-    from onleiharr.cli import recover_authentication
-
-    auto_login_calls = []
-
-    def fake_external_login_automated(client, *, username, password, headless, timeout_secs):
-        auto_login_calls.append(True)
-        client.session = SessionState(access_token="new", refresh_token="newrefresh", user_id="uid", profile_id="pid", library_id="lid", onleihe_id="oid")
-        client.onleihe_id = "oid"
-        client.library_id = "lid"
-        return client.session
-
-    monkeypatch.setattr(cli, "external_login_automated", fake_external_login_automated)
-
-    config = SimpleNamespace(
-        credentials=SimpleNamespace(auth_type="open_id"),
-        external_auth=SimpleNamespace(auto_login=True, headless=True, timeout_secs=120.0, username="extuser", password="extpass", max_login_attempts=5),
-    )
-
-    result = recover_authentication(
-        SimpleNamespace(session_callback=None),
-        config,
-        failed_operation="watch poll",
-        login_attempts=4,
-    )
-
-    assert result == 5
-    assert len(auto_login_calls) == 1
-
-
-def test_recover_authentication_upa_max_login_attempts_exceeded(monkeypatch):
-    from onleiharr.cli import recover_authentication
-
-    login_calls = []
-
-    def fake_login(client, config):
-        login_calls.append(True)
-
-    monkeypatch.setattr(cli, "login", fake_login)
-
-    config = SimpleNamespace(
-        credentials=SimpleNamespace(auth_type="upa"),
-        external_auth=SimpleNamespace(auto_login=False, headless=True, timeout_secs=120.0, username=None, password=None, max_login_attempts=5),
-    )
-
-    result = recover_authentication(
-        SimpleNamespace(),
-        config,
-        failed_operation="watch poll",
-        login_attempts=5,
-    )
-
-    assert result is None
-    assert len(login_calls) == 0
-
-
-def test_recover_authentication_upa_succeeds_on_first_attempt(monkeypatch):
-    from onleiharr.cli import recover_authentication
-
-    login_calls = []
-
-    def fake_login(client, config):
-        login_calls.append(True)
-
-    monkeypatch.setattr(cli, "login", fake_login)
-
-    config = SimpleNamespace(
-        credentials=SimpleNamespace(auth_type="upa"),
-        external_auth=SimpleNamespace(auto_login=False, headless=True, timeout_secs=120.0, username=None, password=None, max_login_attempts=5),
-    )
-
-    result = recover_authentication(
-        SimpleNamespace(),
-        config,
-        failed_operation="watch poll",
-        login_attempts=0,
-    )
-
-    assert result == 1
-    assert len(login_calls) == 1
-
-
-def test_recover_authentication_oidc_disabled_still_returns_none(monkeypatch):
-    from onleiharr.cli import recover_authentication
-
-    config = SimpleNamespace(
-        credentials=SimpleNamespace(auth_type="open_id"),
-        external_auth=SimpleNamespace(auto_login=False, headless=True, timeout_secs=120.0, username=None, password=None, max_login_attempts=5),
-    )
-
-    result = recover_authentication(
-        SimpleNamespace(),
-        config,
-        failed_operation="watch poll",
-        login_attempts=0,
-    )
-
-    assert result is None
-
-
-def test_recover_authentication_oidc_browser_failure_propagates(monkeypatch):
-    from onleiharr._vendor.onleihe import OnleiheAuthError, SessionState
-    from onleiharr.cli import recover_authentication
-
-    def fake_external_login_automated(client, *, username, password, headless, timeout_secs):
-        raise OnleiheAuthError("browser login failed")
-
-    monkeypatch.setattr(cli, "external_login_automated", fake_external_login_automated)
-
-    config = SimpleNamespace(
-        credentials=SimpleNamespace(auth_type="open_id"),
-        external_auth=SimpleNamespace(auto_login=True, headless=True, timeout_secs=120.0, username="extuser", password="extpass", max_login_attempts=5),
-    )
-
-    with pytest.raises(OnleiheAuthError, match="OIDC automated login failed after 5 attempts"):
-        recover_authentication(
-            SimpleNamespace(),
-            config,
-            failed_operation="watch poll",
-            login_attempts=0,
-        )
-
-
-def test_recover_authentication_oidc_browser_failure_logs_error(monkeypatch, caplog):
-    from onleiharr._vendor.onleihe import OnleiheAuthError
-    from onleiharr.cli import recover_authentication
-
-    def fake_external_login_automated(client, *, username, password, headless, timeout_secs):
-        raise OnleiheAuthError("browser login failed")
-
-    monkeypatch.setattr(cli, "external_login_automated", fake_external_login_automated)
-
-    config = SimpleNamespace(
-        credentials=SimpleNamespace(auth_type="open_id"),
-        external_auth=SimpleNamespace(auto_login=True, headless=True, timeout_secs=120.0, username="extuser", password="extpass", max_login_attempts=5),
-    )
-
-    with pytest.raises(OnleiheAuthError, match="OIDC automated login failed after 5 attempts"):
-        recover_authentication(
-            SimpleNamespace(),
-            config,
-            failed_operation="watch poll",
-            login_attempts=0,
-        )
-
-    assert caplog.record_tuples[-1] == (
-        "onleiharr.cli",
-        logging.ERROR,
-        "Automated OIDC login failed during watch poll (attempt 5/5)",
-    )
-
-
-def test_login_command_uses_manual_flow(monkeypatch, capsys):
-    from onleiharr.auth import external_login_manual
-    from onleiharr.cli import main as cli_main
-    from onleiharr._vendor.onleihe import SessionState
-
-    login_calls = []
-
-    def fake_external_login_manual(client):
-        login_calls.append(("manual", client))
-        return SessionState(access_token="tok", refresh_token="ref", user_id="uid", profile_id="pid", library_id="lid", onleihe_id="oid")
-
-    def fake_external_login_browser(client):
-        login_calls.append(("browser", client))
-        return SessionState(access_token="tok", refresh_token="ref", user_id="uid", profile_id="pid", library_id="lid", onleihe_id="oid")
-
-    monkeypatch.setattr("onleiharr.cli.external_login_manual", fake_external_login_manual)
-    monkeypatch.setattr("onleiharr.cli.external_login_browser", fake_external_login_browser)
-
-    config_path = Path("/tmp/test_config.toml")
-    config_text = """
+@pytest.fixture
+def oidc_config(tmp_path: Path) -> AppConfig:
+    path = tmp_path / "onleiharr.toml"
+    path.write_text("""
 [general]
-poll_interval_secs = 300
-
-[credentials]
-auth_type = "open_id"
-host = "example.onleihe.de"
-onleihe_id = "test-onleihe-id"
-library_id = "test-library-id"
-
+watch_product_ids = []
 [notification]
 urls = []
-"""
-    config_path.write_text(config_text)
-
-    args = ["--login", "-c", str(config_path)]
-
-    class FakeStdin:
-        def isatty(self):
-            return True
-
-    class FakeStdout:
-        def isatty(self):
-            return True
-
-    monkeypatch.setattr("sys.stdin", FakeStdin())
-    monkeypatch.setattr("sys.stdout", FakeStdout())
-
-    def fake_create_onleihe_client(config):
-        class FakeClient:
-            def __enter__(self):
-                return self
-            def __exit__(self, *args):
-                pass
-        return FakeClient()
-
-    monkeypatch.setattr("onleiharr.cli.create_onleihe_client", fake_create_onleihe_client)
-
-    def fake_save_session(path, session):
-        pass
-
-    monkeypatch.setattr("onleiharr.cli.save_session", fake_save_session)
-
-    result = cli_main(args)
-
-    assert result == 0
-    assert len(login_calls) == 1
-    assert login_calls[0][0] == "manual"
-
-
-def test_login_browser_command_uses_browser_flow(monkeypatch, capsys):
-    from onleiharr.cli import main as cli_main
-    from onleiharr._vendor.onleihe import SessionState
-
-    login_calls = []
-
-    def fake_external_login_manual(client):
-        login_calls.append(("manual", client))
-        return SessionState(access_token="tok", refresh_token="ref", user_id="uid", profile_id="pid", library_id="lid", onleihe_id="oid")
-
-    def fake_external_login_browser(client):
-        login_calls.append(("browser", client))
-        return SessionState(access_token="tok", refresh_token="ref", user_id="uid", profile_id="pid", library_id="lid", onleihe_id="oid")
-
-    monkeypatch.setattr("onleiharr.cli.external_login_manual", fake_external_login_manual)
-    monkeypatch.setattr("onleiharr.cli.external_login_browser", fake_external_login_browser)
-
-    config_path = Path("/tmp/test_config_browser.toml")
-    config_text = """
-[general]
-poll_interval_secs = 300
-
 [credentials]
 auth_type = "open_id"
+session_path = "session.json"
 host = "example.onleihe.de"
-onleihe_id = "test-onleihe-id"
-library_id = "test-library-id"
-
-[notification]
-urls = []
-"""
-    config_path.write_text(config_text)
-
-    args = ["--login", "--login-browser", "-c", str(config_path)]
-
-    class FakeStdin:
-        def isatty(self):
-            return True
-
-    class FakeStdout:
-        def isatty(self):
-            return True
-
-    monkeypatch.setattr("sys.stdin", FakeStdin())
-    monkeypatch.setattr("sys.stdout", FakeStdout())
-
-    def fake_create_onleihe_client(config):
-        class FakeClient:
-            def __enter__(self):
-                return self
-            def __exit__(self, *args):
-                pass
-        return FakeClient()
-
-    monkeypatch.setattr("onleiharr.cli.create_onleihe_client", fake_create_onleihe_client)
-
-    def fake_save_session(path, session):
-        pass
-
-    monkeypatch.setattr("onleiharr.cli.save_session", fake_save_session)
-
-    result = cli_main(args)
-
-    assert result == 0
-    assert len(login_calls) == 1
-    assert login_calls[0][0] == "browser"
-
-
-def test_login_command_never_uses_automated_flow(monkeypatch, capsys):
-    from onleiharr.cli import main as cli_main
-    from onleiharr._vendor.onleihe import SessionState
-
-    auto_login_calls = []
-
-    def fake_external_login_automated(client, *, username, password, headless, timeout_secs):
-        auto_login_calls.append(True)
-        return SessionState(access_token="tok", refresh_token="ref", user_id="uid", profile_id="pid", library_id="lid", onleihe_id="oid")
-
-    monkeypatch.setattr("onleiharr.cli.external_login_automated", fake_external_login_automated)
-
-    config_path = Path("/tmp/test_config_auto.toml")
-    config_text = """
-[general]
-poll_interval_secs = 300
-
-[credentials]
-auth_type = "open_id"
-host = "example.onleihe.de"
-onleihe_id = "test-onleihe-id"
-library_id = "test-library-id"
-
+onleihe_id = "oid"
+library_id = "lid"
 [external_auth]
 auto_login = true
-username = "testuser"
-password = "testpass"
-
-[notification]
-urls = []
-"""
-    config_path.write_text(config_text)
-
-    args = ["--login", "-c", str(config_path)]
-
-    class FakeStdin:
-        def isatty(self):
-            return True
-
-    class FakeStdout:
-        def isatty(self):
-            return True
-
-    monkeypatch.setattr("sys.stdin", FakeStdin())
-    monkeypatch.setattr("sys.stdout", FakeStdout())
-
-    def fake_external_login_manual(client):
-        return SessionState(access_token="tok", refresh_token="ref", user_id="uid", profile_id="pid", library_id="lid", onleihe_id="oid")
-
-    monkeypatch.setattr("onleiharr.cli.external_login_manual", fake_external_login_manual)
-
-    def fake_create_onleihe_client(config):
-        class FakeClient:
-            def __enter__(self):
-                return self
-            def __exit__(self, *args):
-                pass
-        return FakeClient()
-
-    monkeypatch.setattr("onleiharr.cli.create_onleihe_client", fake_create_onleihe_client)
-
-    def fake_save_session(path, session):
-        pass
-
-    monkeypatch.setattr("onleiharr.cli.save_session", fake_save_session)
-
-    result = cli_main(args)
-
-    assert result == 0
-    assert len(auto_login_calls) == 0
+username = "reader"
+password = "dummy-secret"
+""")
+    return cli.load_config(path, env={})
 
 
-@pytest.mark.browser
-def test_upa_startup_does_not_import_playwright(monkeypatch, capsys):
-    from onleiharr.cli import main as cli_main
-
-    config_path = Path("/tmp/test_config_upa.toml")
-    config_text = """
-[general]
-poll_interval_secs = 300
-
-[credentials]
-auth_type = "upa"
-host = "example.onleihe.de"
-username = "upauser"
-password = "upapass"
-onleihe_id = "test-onleihe-id"
-library_id = "test-library-id"
-
-[notification]
-urls = []
-"""
-    config_path.write_text(config_text)
-
-    args = ["-c", str(config_path), "--once"]
-
-    playwright_imported = []
-
-    original_sync_playwright = None
-
-    def fake_sync_playwright():
-        playwright_imported.append(True)
-        raise RuntimeError("Playwright should not be imported for UPA")
-
-    try:
-        import playwright.sync_api
-        original_sync_playwright = playwright.sync_api.sync_playwright
-    except ImportError:
-        pass
-
-    monkeypatch.setattr("playwright.sync_api.sync_playwright", fake_sync_playwright)
-
-    def fake_create_onleihe_client(config):
-        class FakeClient:
-            closed = False
-            onleihe_id = None
-            library_id = None
-            session = None
-            session_callback = None
-
-            def close(self):
-                self.closed = True
-
-            def maintenance_active(self):
-                return False
-
-            def login(self, username, password, **kwargs):
-                pass
-
-        return FakeClient()
-
-    monkeypatch.setattr("onleiharr.cli.create_onleihe_client", fake_create_onleihe_client)
-
-    def fake_login(client, config):
-        pass
-
-    monkeypatch.setattr("onleiharr.cli.login", fake_login)
-
-    def fake_fetch_all_watched_media(client, config, *, log_summary=False):
-        return cli.WatchPollResult(media=[])
-
-    monkeypatch.setattr("onleiharr.cli.fetch_all_watched_media", fake_fetch_all_watched_media)
-
-    monkeypatch.setattr("onleiharr.cli.build_apprise", lambda config: None)
-    monkeypatch.setattr("onleiharr.cli.build_gourou_client", lambda config: None)
+@pytest.fixture
+def watcher(monkeypatch: pytest.MonkeyPatch, oidc_config: AppConfig) -> Mock:
+    client = Mock(spec=cli.OnleiheClient)
+    client.maintenance_active.return_value = False
+    client.session = cli.SessionState()
+    client.onleihe_id = "oid"
+    client.library_id = "lid"
+    cli.save_session(
+        oidc_config.credentials.session_path, cli.SessionState(refresh_token="valid")
+    )
+    monkeypatch.setattr(cli, "create_onleihe_client", lambda config: client)
+    monkeypatch.setattr(cli, "build_gourou_client", lambda config: None)
+    monkeypatch.setattr(cli, "build_apprise", lambda config: None)
+    monkeypatch.setattr(cli, "external_login_automated", Mock())
+    monkeypatch.setattr(cli, "notify_external_auth_required", Mock())
     monkeypatch.setattr(
-        "onleiharr.cli.time",
-        SimpleNamespace(monotonic=lambda: 0.0, sleep=lambda secs: None),
+        cli, "fetch_all_watched_media", Mock(return_value=cli.WatchPollResult([]))
+    )
+    monkeypatch.setattr(cli, "time", SimpleNamespace(monotonic=lambda: 0, sleep=Mock()))
+    return client
+
+
+@pytest.mark.parametrize("session", ["valid", "missing", "corrupt", "expired"])
+def test_login_openid_session(
+    oidc_config: AppConfig, watcher: Mock, session: str
+) -> None:
+    path = oidc_config.credentials.session_path
+    if session == "missing":
+        path.unlink()
+    elif session == "corrupt":
+        path.write_text("[broken")
+    elif session == "expired":
+        watcher.refresh.side_effect = OnleiheAuthError("expired")
+    cli.login(watcher, oidc_config)
+    if session == "valid":
+        watcher.refresh.assert_called_once()
+        cli.external_login_automated.assert_not_called()
+    else:
+        cli.external_login_automated.assert_called_once_with(
+            watcher,
+            username="reader",
+            password="dummy-secret",
+            headless=True,
+            timeout_secs=120,
+        )
+
+
+@pytest.mark.parametrize("phase", ["startup", "poll", "media", "my-media", "seed"])
+@pytest.mark.parametrize("limit", [1, 5])
+def test_oidc_failed_logins_are_bounded(
+    oidc_config: AppConfig,
+    watcher: Mock,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    phase: str,
+    limit: int,
+) -> None:
+    oidc_config.external_auth.max_login_attempts = limit
+    expired = OnleiheAuthError("expired")
+    cli.external_login_automated.side_effect = OnleiheAuthError("dummy-secret")
+    if phase == "startup":
+        watcher.refresh.side_effect = expired
+    elif phase == "poll":
+        cli.fetch_all_watched_media.side_effect = expired
+    elif phase == "media":
+        cli.fetch_all_watched_media.side_effect = [
+            cli.WatchPollResult([], successful_sources={"test"}),
+            cli.WatchPollResult([watched_media(product_id="book", available=True)]),
+        ]
+        watcher.lend.side_effect = expired
+    else:
+        monkeypatch.setattr(cli, "build_gourou_client", lambda config: object())
+        oidc_config.gourou.lendings_poll_interval_secs = 1
+        cli.time.monotonic = Mock(side_effect=[0, 2])
+        monkeypatch.setattr(
+            cli,
+            "process_my_media_downloads",
+            Mock(side_effect=[expired] if phase == "seed" else [0, expired]),
+        )
+    with pytest.raises(OnleiheAuthError, match=f"after {limit} attempts"):
+        cli.run_loop(
+            oidc_config, SimpleNamespace(test_notification=False, once=phase != "media")
+        )
+    assert cli.external_login_automated.call_count == limit
+    cli.notify_external_auth_required.assert_called_once_with(None, oidc_config)
+    watcher.close.assert_called_once()
+    assert "dummy-secret" not in caplog.text
+
+
+@pytest.mark.parametrize("startup", [True, False])
+def test_oidc_maintenance_does_not_consume_attempt(
+    oidc_config: AppConfig, watcher: Mock, startup: bool
+) -> None:
+    oidc_config.external_auth.max_login_attempts = 1
+    if startup:
+        oidc_config.credentials.session_path.unlink()
+    else:
+        cli.fetch_all_watched_media.side_effect = [
+            OnleiheAuthError("expired"),
+            cli.WatchPollResult([]),
+        ]
+    cli.external_login_automated.side_effect = [OnleiheAuthError("maintenance"), None]
+    watcher.maintenance_active.side_effect = [True, False]
+    cli.run_loop(oidc_config, SimpleNamespace(test_notification=False, once=True))
+    assert cli.external_login_automated.call_count == 2
+    cli.notify_external_auth_required.assert_not_called()
+
+
+def test_oidc_recovery_shares_limit_until_complete_cycle(
+    oidc_config: AppConfig, watcher: Mock
+) -> None:
+    oidc_config.external_auth.max_login_attempts = 2
+    expired = OnleiheAuthError("expired")
+    cli.fetch_all_watched_media.side_effect = [
+        expired,
+        cli.WatchPollResult([], successful_sources={"test"}),
+        cli.WatchPollResult([watched_media(product_id="book", available=True)]),
+        expired,
+        expired,
+    ]
+    watcher.lend.side_effect = expired
+    with pytest.raises(OnleiheAuthError, match="after 2 attempts"):
+        cli.run_loop(oidc_config, SimpleNamespace(test_notification=False, once=False))
+    assert cli.external_login_automated.call_count == 3
+    watcher.lend.assert_called_once_with("book")
+
+
+def test_oidc_last_attempt_can_succeed(oidc_config: AppConfig, watcher: Mock) -> None:
+    oidc_config.external_auth.headless = False
+    oidc_config.external_auth.timeout_secs = 60
+    cli.external_login_automated.side_effect = [OnleiheAuthError("expired"), None]
+    count = cli.recover_authentication(
+        watcher, oidc_config, failed_operation="poll", login_attempts=3
+    )
+    assert count == 5
+    cli.external_login_automated.assert_called_with(
+        watcher,
+        username="reader",
+        password="dummy-secret",
+        headless=False,
+        timeout_secs=60,
     )
 
-    result = cli_main(args)
 
-    assert result == 0
-    assert len(playwright_imported) == 0
+def test_automatic_login_disabled(oidc_config: AppConfig, watcher: Mock) -> None:
+    oidc_config.external_auth.auto_login = False
+    watcher.refresh.side_effect = OnleiheAuthError("expired")
+    with pytest.raises(OnleiheAuthError, match="expired"):
+        cli.run_loop(oidc_config, SimpleNamespace(test_notification=False, once=True))
+    cli.external_login_automated.assert_not_called()
+    cli.notify_external_auth_required.assert_called_once()
 
 
-def test_errors_and_logs_contain_no_secrets(monkeypatch, capsys):
-    from onleiharr.cli import main as cli_main
-    from onleiharr._vendor.onleihe import OnleiheAuthError, SessionState
+@pytest.mark.parametrize("browser", [False, True])
+def test_explicit_login_never_uses_automatic_flow(
+    oidc_config: AppConfig, monkeypatch: pytest.MonkeyPatch, browser: bool
+) -> None:
+    monkeypatch.setattr(sys, "stdin", TtyStringIO())
+    monkeypatch.setattr(sys, "stdout", TtyStringIO())
+    monkeypatch.setattr(cli, "external_login_automated", Mock())
+    save = Mock(wraps=cli.save_session)
+    monkeypatch.setattr(cli, "save_session", save)
+    monkeypatch.setattr(
+        cli.OnleiheClient, "_post_auth", lambda *a, **kw: {"accessToken": "token"}
+    )
 
-    config_path = Path("/tmp/test_config_secrets.toml")
-    config_text = """
-[general]
-poll_interval_secs = 300
+    def exchange(client: cli.OnleiheClient) -> cli.SessionState:
+        return client.login_open_id("dummy", redirect_url="https://example.onleihe.de")
 
-[credentials]
-auth_type = "open_id"
-host = "example.onleihe.de"
-onleihe_id = "test-onleihe-id"
-library_id = "test-library-id"
+    manual = Mock(side_effect=exchange)
+    managed = Mock(side_effect=exchange)
+    monkeypatch.setattr(cli, "external_login_manual", manual)
+    monkeypatch.setattr(cli, "external_login_browser", managed)
+    args = ["--login", "-c", str(oidc_config.config_path)]
+    if browser:
+        args.append("--login-browser")
+    assert cli.main(args) == 0
+    save.assert_called_once()
+    assert (
+        cli.load_session(oidc_config.credentials.session_path).access_token == "token"
+    )
+    assert (manual.call_count, managed.call_count) == ((0, 1) if browser else (1, 0))
+    cli.external_login_automated.assert_not_called()
 
-[external_auth]
-auto_login = true
-username = "super-secret-user"
-password = "super-secret-pass"
 
-[notification]
-urls = []
-"""
-    config_path.write_text(config_text)
+def test_upa_startup_does_not_import_playwright(
+    oidc_config: AppConfig, watcher: Mock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import builtins
 
-    args = ["--login", "-c", str(config_path)]
+    original_import = builtins.__import__
 
-    class FakeStdin:
-        def isatty(self):
-            return True
+    def check_import(name, *args, **kwargs):
+        if name.split(".")[0] == "playwright":
+            pytest.fail("UPA tried to import Playwright")
+        return original_import(name, *args, **kwargs)
 
-    class FakeStdout:
-        def isatty(self):
-            return True
+    monkeypatch.setattr(builtins, "__import__", check_import)
+    config = oidc_config
+    config.credentials.auth_type = "upa"
+    config.credentials.username = "upauser"
+    config.credentials.password = "upapass"
+    cli.run_loop(config, SimpleNamespace(test_notification=False, once=True))
+    watcher.login.assert_called_once_with(
+        "upauser",
+        "upapass",
+        onleihe_id="oid",
+        library_id="lid",
+        onleihe_name=None,
+        library_name=None,
+    )
+    cli.external_login_automated.assert_not_called()
 
-    monkeypatch.setattr("sys.stdin", FakeStdin())
-    monkeypatch.setattr("sys.stdout", FakeStdout())
 
-    def fake_external_login_manual(client):
-        raise OnleiheAuthError("authentication failed")
+@pytest.mark.parametrize("available", [True, False])
+def test_oidc_recovery_never_repeats_completed_account_actions(
+    watcher: Mock,
+    oidc_config: AppConfig,
+    monkeypatch: pytest.MonkeyPatch,
+    available: bool,
+) -> None:
+    item = watched_media(product_id="book", available=available)
+    cli.fetch_all_watched_media.side_effect = [
+        cli.WatchPollResult([], successful_sources={"test"}),
+        cli.WatchPollResult([item]),
+        cli.WatchPollResult([item]),
+    ]
+    watcher.lend.return_value = {}
+    notify = Mock(side_effect=[OnleiheAuthError("expired"), True])
+    monkeypatch.setattr(cli, "notify", notify)
 
-    monkeypatch.setattr("onleiharr.cli.external_login_manual", fake_external_login_manual)
+    class Done(Exception):
+        pass
 
-    def fake_create_onleihe_client(config):
-        class FakeClient:
-            def __enter__(self):
-                return self
-            def __exit__(self, *args):
-                pass
-        return FakeClient()
+    cli.time.sleep.side_effect = [None, Done]
+    with pytest.raises(Done):
+        cli.run_loop(oidc_config, SimpleNamespace(test_notification=False, once=False))
+    assert (watcher.lend.call_count, watcher.reserve.call_count) == (
+        (1, 0) if available else (0, 1)
+    )
+    cli.external_login_automated.assert_called_once()
+    assert notify.call_count == 2
 
-    monkeypatch.setattr("onleiharr.cli.create_onleihe_client", fake_create_onleihe_client)
 
-    with pytest.raises(OnleiheAuthError, match="authentication failed"):
-        cli_main(args)
+@pytest.mark.parametrize("runtime", [False, True])
+def test_automated_session_saved_once_and_reused(
+    oidc_config: AppConfig, monkeypatch: pytest.MonkeyPatch, runtime: bool
+) -> None:
+    save = Mock(wraps=cli.save_session)
+    monkeypatch.setattr(cli, "save_session", save)
+    post = Mock(
+        side_effect=[
+            {"accessToken": "new", "refreshToken": "refresh"},
+            {"accessToken": "renewed"},
+        ]
+    )
+    monkeypatch.setattr(cli.OnleiheClient, "_post_auth", post)
 
-    captured = capsys.readouterr()
-    combined = captured.out + captured.err
+    def exchange(client: cli.OnleiheClient, **kwargs: object) -> cli.SessionState:
+        return client.login_open_id("dummy", redirect_url="https://example.onleihe.de")
 
-    assert "super-secret-user" not in combined
-    assert "super-secret-pass" not in combined
+    automated = Mock(side_effect=exchange)
+    monkeypatch.setattr(cli, "external_login_automated", automated)
+    with cli.create_onleihe_client(oidc_config) as client:
+        if runtime:
+            assert (
+                cli.recover_authentication(
+                    client, oidc_config, failed_operation="poll", login_attempts=0
+                )
+                == 1
+            )
+        else:
+            cli.login(client, oidc_config)
+        save.assert_called_once_with(
+            oidc_config.credentials.session_path, client.session
+        )
+    with cli.create_onleihe_client(oidc_config) as client:
+        cli.login(client, oidc_config)
+        assert client.session.access_token == "renewed"
+    automated.assert_called_once()
+    assert save.call_count == 2
+    assert (
+        cli.load_session(oidc_config.credentials.session_path).access_token == "renewed"
+    )

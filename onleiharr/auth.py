@@ -8,18 +8,21 @@ import tempfile
 import time
 from dataclasses import asdict
 from pathlib import Path
-from typing import Callable, Protocol
-from urllib.parse import parse_qs, urlparse
+from typing import TYPE_CHECKING, Callable
+from urllib.parse import parse_qs, urlsplit
 
 from onleiharr._vendor.onleihe import OnleiheAuthError, OnleiheClient, SessionState
-from onleiharr.external_auth import get_login_handler
+from onleiharr.external_auth import get_login_handler, login_origin
+
+if TYPE_CHECKING:
+    from playwright.sync_api import Page, PlaywrightContextManager, Request, Route
 
 
-def _load_sync_playwright():
+def _load_sync_playwright() -> Callable[[], PlaywrightContextManager] | None:
     try:
         from playwright.sync_api import sync_playwright
     except ImportError:
-        sync_playwright = None  # type: ignore[assignment]
+        return None
     return sync_playwright
 
 
@@ -31,31 +34,18 @@ def _find_system_browser() -> str | None:
     return None
 
 
-def _origins_match(url: str, target_scheme: str, target_host: str, target_port: int | None) -> bool:
-    try:
-        parsed = urlparse(url)
-    except Exception:
+def _matches_redirect(url: str, redirect_url: str) -> bool:
+    origin = login_origin(redirect_url)
+    if origin is None or login_origin(url) != origin:
         return False
-    if parsed.scheme.casefold() != target_scheme.casefold():
-        return False
-    if parsed.hostname is None:
-        return False
-    if parsed.hostname.casefold() != target_host.casefold():
-        return False
-    if parsed.hostname.casefold().endswith(target_host.casefold()) and len(parsed.hostname) > len(target_host):
-        return False
-    effective_port = parsed.port or (443 if parsed.scheme.casefold() == "https" else 80)
-    if target_port is None:
-        target_port = 443 if target_scheme.casefold() == "https" else 80
-    if effective_port != target_port:
-        return False
-    return True
+    return (urlsplit(url).path or "/") == (urlsplit(redirect_url).path or "/")
 
 
-def _normalize_path(path: str) -> str:
-    if not path or path == "/":
-        return ""
-    return path
+def _is_callback(url: str, redirect_url: str) -> bool:
+    if not _matches_redirect(url, redirect_url):
+        return False
+    query = parse_qs(urlsplit(url).query, keep_blank_values=True)
+    return "code" in query or "error" in query
 
 
 def default_session_path(config_path: Path) -> Path:
@@ -69,6 +59,8 @@ def load_session(path: Path) -> SessionState:
         raise OnleiheAuthError(
             f"Could not load external login session from {path}: {exc}"
         ) from exc
+    if not isinstance(data, dict):
+        raise OnleiheAuthError("Invalid external login session")
     allowed = set(SessionState.__dataclass_fields__)
     return SessionState(**{key: value for key, value in data.items() if key in allowed})
 
@@ -94,20 +86,19 @@ def _complete_external_login(
     expected_state: str,
     redirect_url: str,
 ) -> SessionState:
-    parsed = urlparse(callback_url)
-    if not _origins_match(callback_url, "https", client.host, None):
+    if not _matches_redirect(callback_url, redirect_url) or not _matches_redirect(
+        redirect_url, f"https://{client.host}"
+    ):
         raise OnleiheAuthError(
             "Redirect URL does not belong to the configured Onleihe host"
         )
-    query = parse_qs(parsed.query)
-    if query.get("state", [None])[0] != expected_state:
+    query = parse_qs(urlsplit(callback_url).query, keep_blank_values=True)
+    if query.get("state") != [expected_state]:
         raise OnleiheAuthError("OpenID redirect state does not match")
-    code = query.get("code", [None])[0]
-    if not code:
-        error = query.get(
-            "error_description", query.get("error", ["missing authorization code"])
-        )[0]
-        raise OnleiheAuthError(f"OpenID authorization failed: {error}")
+    codes = query.get("code", [])
+    if "error" in query or len(codes) != 1 or not codes[0]:
+        raise OnleiheAuthError("OpenID authorization failed")
+    code = codes[0]
     return client.login_open_id(code, redirect_url=redirect_url)
 
 
@@ -125,21 +116,15 @@ def _external_login_request(client: OnleiheClient) -> tuple[str, str, str]:
     return authorization_url, redirect_url, expected_state
 
 
-class _PageLike(Protocol):
-    def goto(self, url: str) -> None: ...
-    def wait_for_timeout(self, ms: int) -> None: ...
-    def on(self, event: str, callback: Callable) -> None: ...
-
-
 def _run_external_login_browser(
     authorization_url: str,
     redirect_url: str,
     expected_state: str,
     headless: bool,
     timeout_secs: float,
-    login_handler: Callable[[_PageLike], None] | None = None,
+    login_handler: Callable[[Page], None] | None = None,
     *,
-    client: OnleiheClient | None = None,
+    client: OnleiheClient,
 ) -> SessionState:
     sync_pw = _load_sync_playwright()
     if sync_pw is None:
@@ -148,111 +133,100 @@ def _run_external_login_browser(
         )
 
     callback_url: str | None = None
-    page_ref: list[_PageLike] = []
 
-    def intercept(route) -> None:
+    def intercept(route: Route) -> None:
         nonlocal callback_url
         candidate = route.request.url
-        parsed = urlparse(candidate)
-        if "code" in parse_qs(parsed.query) or "error" in parse_qs(parsed.query):
-            if _origins_match(candidate, parsed.scheme, parsed.hostname or "", parsed.port):
-                callback_url = candidate
-                route.abort()
-                return
-        route.continue_()
+        if route.request.is_navigation_request() and _is_callback(
+            candidate, redirect_url
+        ):
+            callback_url = candidate
+            route.abort()
+        else:
+            route.continue_()
+
+    def observe_redirect(request: Request) -> None:
+        # Playwright routes only the first URL in an HTTP redirect chain.
+        nonlocal callback_url
+        if (
+            request.redirected_from is not None
+            and request.is_navigation_request()
+            and _is_callback(request.url, redirect_url)
+        ):
+            callback_url = request.url
 
     deadline = time.monotonic() + timeout_secs
-    browser = None
+
+    def remaining_ms() -> float:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise OnleiheAuthError("Timed out waiting for the external login callback")
+        return remaining * 1000
+
     try:
         with sync_pw() as playwright:
-            system_browser = _find_system_browser()
             try:
-                if system_browser:
-                    browser = playwright.chromium.launch(executable_path=system_browser, headless=headless)
-                else:
-                    browser = playwright.chromium.launch(headless=headless)
+                browser = playwright.chromium.launch(
+                    executable_path=_find_system_browser(),
+                    headless=headless,
+                    timeout=remaining_ms(),
+                )
             except Exception:
                 raise OnleiheAuthError(
-                    "Failed to launch browser. Install a supported browser: "
-                    "system Chromium (chromium/chromium-browser) or "
-                    "run 'python -m playwright install chromium'."
+                    "Failed to launch browser. Install Chromium or Google Chrome "
+                    "or run 'python -m playwright install chromium'."
                 ) from None
-            page = browser.new_page()
-            page_ref.append(page)
-            page.route("**/*", intercept)
             try:
-                page.goto(authorization_url)
-            except Exception:
-                raise OnleiheAuthError(
-                    "Failed to navigate to authorization URL"
-                ) from None
-
-            # Validate login origin before calling handler
-            if login_handler is not None:
+                page = browser.new_page()
+                page.route("**/*", intercept)
+                page.on("request", observe_redirect)
                 try:
-                    current_url = page.url
-                    auth_parsed = urlparse(authorization_url)
-                    if not _origins_match(
-                        current_url,
-                        auth_parsed.scheme or "https",
-                        auth_parsed.hostname or "",
-                        auth_parsed.port,
-                    ):
+                    page.goto(authorization_url, timeout=remaining_ms())
+                except Exception:
+                    if callback_url is None:
+                        raise OnleiheAuthError(
+                            "Failed to navigate to authorization URL"
+                        ) from None
+
+                if login_handler is not None and callback_url is None:
+                    origin = login_origin(authorization_url)
+                    if origin is None or login_origin(page.url) != origin:
                         raise OnleiheAuthError(
                             "Login page redirected to an unexpected origin"
-                        ) from None
-                except OnleiheAuthError:
-                    raise
-                except Exception:
-                    raise OnleiheAuthError(
-                        "Failed to validate login page origin"
-                    ) from None
-                try:
+                        )
+                    page.set_default_timeout(remaining_ms())
                     login_handler(page)
-                except OnleiheAuthError:
-                    raise
-                except Exception:
-                    raise OnleiheAuthError(
-                        "External login handler failed"
-                    ) from None
-            # Wait for navigation to complete and check page URL for callback
-            while callback_url is None and time.monotonic() < deadline:
-                page.wait_for_timeout(200)
-                current_url = page.url
-                parsed = urlparse(current_url)
-                query = parse_qs(parsed.query)
-                if "code" in query or "error" in query:
-                    if _origins_match(current_url, parsed.scheme, parsed.hostname or "", parsed.port):
-                        callback_url = current_url
-                    break
-    finally:
-        if browser is not None:
-            try:
+
+                while callback_url is None:
+                    if _is_callback(page.url, redirect_url):
+                        callback_url = page.url
+                        break
+                    page.wait_for_timeout(min(200, remaining_ms()))
+            finally:
                 browser.close()
-            except Exception:
-                pass
+    except OnleiheAuthError:
+        raise
+    except Exception:
+        # Playwright errors can include credentials, URL parameters and page text.
+        raise OnleiheAuthError("External browser login failed") from None
 
-    if callback_url is None:
-        raise OnleiheAuthError("Timed out waiting for the external login callback")
-
-    if client is not None:
-        return _complete_external_login(
-            client,
-            callback_url=callback_url,
-            expected_state=expected_state,
-            redirect_url=redirect_url,
-        )
-
-    raise OnleiheAuthError(
-        "External login requires an OnleiheClient to complete the session exchange"
+    return _complete_external_login(
+        client,
+        callback_url=callback_url,
+        expected_state=expected_state,
+        redirect_url=redirect_url,
     )
 
 
 def external_login_manual(client: OnleiheClient, *, input_func=input) -> SessionState:
     authorization_url, redirect_url, expected_state = _external_login_request(client)
     print("Open the following URL in a browser on your local workstation.")
-    print("Before logging in, disable JavaScript for this browser tab (for example through DevTools).")
-    print("This prevents the Onleihe web app from consuming the one-time authorization code.")
+    print(
+        "Before logging in, disable JavaScript for this browser tab (for example through DevTools)."
+    )
+    print(
+        "This prevents the Onleihe web app from consuming the one-time authorization code."
+    )
     print(authorization_url)
     callback_url = input_func(
         "After the redirect, paste the complete https://...onleihe.de/?code=... URL: "
@@ -294,22 +268,18 @@ def external_login_automated(
 ) -> SessionState:
     """Perform exactly one unattended OIDC login for a supported provider.
 
-    Selects a handler by hostname only.  If no handler exists for the
+    Selects a handler by HTTPS origin.  If no handler exists for the
     provider, raises ``OnleiheAuthError`` before launching a browser.
     """
     authorization_url, redirect_url, expected_state = _external_login_request(client)
 
     handler = get_login_handler(authorization_url)
     if handler is None:
-        try:
-            parsed_hostname = urlparse(authorization_url).hostname or "unknown"
-        except Exception:
-            parsed_hostname = "unknown"
         raise OnleiheAuthError(
-            f"Automated login is not supported for provider: {parsed_hostname}"
+            "Automated login is not supported for this unknown provider"
         )
 
-    def _handler(page: object) -> None:
+    def _handler(page: Page) -> None:
         handler(page, username=username, password=password)
 
     return _run_external_login_browser(

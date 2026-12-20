@@ -29,7 +29,8 @@ Build / Run / Lint / Test Commands
 - Source shim: `python main.py`.
 - Quick smoke: `python -m py_compile onleiharr/*.py onleiharr/_vendor/onleihe/*.py main.py`.
 - Test setup: `python -m pip install -e '.[test]' build twine`.
-- CI tests: `python -m pytest -m 'not private_live and not invasive_live'`.
+- CI tests: `python -m pytest -m 'not browser and not private_live and not invasive_live'`.
+- Browser tests: install `python -m pip install -e '.[test,external-auth]'` and `python -m playwright install chromium`, then run `python -m pytest --run-browser -m 'browser and not private_live and not invasive_live'` with dummy credentials only.
 - Single pytest pattern: `pytest tests/test_file.py -k name_substring`.
 - Lint optional: `pip install ruff` then `ruff check .`.
 - Format optional: `pip install black` then `black onleiharr tests *.py`.
@@ -37,7 +38,7 @@ Build / Run / Lint / Test Commands
 - Docker build: `docker build -t onleiharr .`.
 
 GitHub Actions and releases
-- Validate workflows with `actionlint`. CI tests Python 3.10 through 3.14 and builds both distributions in parallel. Keep the aggregate check named `CI passed`.
+- Validate workflows with `actionlint`. CI tests Python 3.10 through 3.14 and builds both distributions in parallel. The separate Chromium job runs on Python 3.14. Keep all three jobs required by `CI passed`.
 - After a successful run, configure a main ruleset requiring PRs and an up-to-date `CI passed` check, blocking force pushes and deletion. No additional review is required.
 - Preserve the original wheel and sdist filenames with separate unarchived uploads. PR versions include the PR number and checked-out merge commit hash. Test downloaded wheels with `pipx install --suffix=-ci --force ./<wheel>.whl` and `onleiharr-ci --version`.
 - Configure the GitHub environment `pypi` for tags `v*` only, without an approval gate. Register the PyPI Trusted Publisher for `nzb-tuxxx/Onleiharr`, workflow `release.yml`, environment `pypi`. Only the publish job needs OIDC write access.
@@ -49,6 +50,8 @@ Configuration Expectations
   - [[watch_categories]]: category_ids/category_urls plus keywords for each category watch.
   - [notification]: urls list or apprise_config_path optional; test_notification; email optional.
   - [credentials]: host, auth_type, onleihe_name or onleihe_id, and library_name or library_id; UPA also needs username/password, while OpenID uses a persisted session_path.
+- Optional `[external_auth]` for Munich OpenID only. Defaults are `auto_login = false`, `headless = true`, `timeout_secs = 120.0`, and `max_login_attempts = 5`. For automated login, `ONLEIHARR_EXTERNAL_USERNAME` and `ONLEIHARR_EXTERNAL_PASSWORD` override the section's username and password individually. Never write these credentials from the wizard.
+- Keep Playwright optional. Prefer system Chromium/Chrome and support managed Chromium. Auto-login attempts share a limit across an interrupted watch cycle. Preserve one recovery for UPA and interactive `--login`.
 - Env overrides: `ONLEIHARR_CONFIG`, `ONLEIHARR_USERNAME`, `ONLEIHARR_PASSWORD`, `ONLEIHARR_HOST`, `ONLEIHARR_ONLEIHE_NAME`, `ONLEIHARR_ONLEIHE_ID`, `ONLEIHARR_LIBRARY_NAME`, `ONLEIHARR_LIBRARY_ID`, `ONLEIHARR_AUTH_TYPE`, `ONLEIHARR_SESSION_PATH`, `ONLEIHARR_WATCH_PRODUCT_IDS`, `ONLEIHARR_EMAIL`, `ONLEIHARR_APPRISE_URLS`, `ONLEIHARR_APPRISE_CONFIG`, `ONLEIHARR_POLL_INTERVAL`, `ONLEIHARR_TEST_NOTIFICATION`, and the `ONLEIHARR_GOUROU_*` variables.
 - `watch_product_ids` are explicit product/series watches and do not use keyword checks.
 - `watch_categories` use the vendored API to resolve category tree element ids to API search queries, then filter by keywords according to the global keyword_match_mode.

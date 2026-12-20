@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import sys
 from dataclasses import dataclass, field
@@ -84,8 +85,8 @@ class ExternalAuthConfig:
     auto_login: bool = False
     headless: bool = True
     timeout_secs: float = 120.0
-    username: str | None = None
-    password: str | None = None
+    username: str | None = field(default=None, repr=False)
+    password: str | None = field(default=None, repr=False)
     max_login_attempts: int = 5
 
 
@@ -95,8 +96,8 @@ class AppConfig:
     notification: NotificationConfig
     credentials: Credentials
     gourou: GourouConfig
+    config_path: Path
     external_auth: ExternalAuthConfig = field(default_factory=ExternalAuthConfig)
-    config_path: Path = field(default_factory=Path)
 
 
 class ConfigError(Exception):
@@ -275,7 +276,7 @@ def load_config(path: Path, env: os._Environ[str] | None = None) -> AppConfig:
 
     credentials = _load_credentials(credentials_section, environ, base=path.parent)
     gourou = _load_gourou(gourou_section, environ, base=path.parent)
-    external_auth = _load_external_auth(data.get("external_auth", {}), environ, base=path.parent)
+    external_auth = _load_external_auth(_section(data, "external_auth"), environ)
 
     return AppConfig(
         general=GeneralConfig(
@@ -540,30 +541,37 @@ def _load_gourou(section: dict[str, Any], environ: os._Environ[str], *, base: Pa
 
 
 def _load_external_auth(
-    section: dict[str, Any], environ: os._Environ[str], *, base: Path
+    section: dict[str, Any], environ: os._Environ[str]
 ) -> ExternalAuthConfig:
-    auto_login = bool(section.get("auto_login", False))
-    headless = bool(section.get("headless", True))
-    timeout_secs = float(section.get("timeout_secs", 120.0))
-    max_login_attempts = int(section.get("max_login_attempts", 5))
+    auto_login = section.get("auto_login", False)
+    headless = section.get("headless", True)
+    timeout_secs = section.get("timeout_secs", 120.0)
+    max_login_attempts = section.get("max_login_attempts", 5)
 
-    if timeout_secs <= 0:
-        raise ConfigError("external_auth.timeout_secs must be greater than zero.")
+    for key in ("auto_login", "headless"):
+        if key in section and not isinstance(section[key], bool):
+            raise ConfigError(f"external_auth.{key} must be a boolean.")
+    for key in ("username", "password"):
+        if key in section and not isinstance(section[key], str):
+            raise ConfigError(f"external_auth.{key} must be a string.")
+    if (
+        type(timeout_secs) not in (int, float)
+        or not math.isfinite(timeout_secs)
+        or timeout_secs <= 0
+    ):
+        raise ConfigError(
+            "external_auth.timeout_secs must be finite and greater than zero."
+        )
+    if type(max_login_attempts) is not int or max_login_attempts <= 0:
+        raise ConfigError(
+            "external_auth.max_login_attempts must be a positive integer."
+        )
 
-    if max_login_attempts <= 0:
-        raise ConfigError("external_auth.max_login_attempts must be greater than zero.")
-
-    toml_username = section.get("username")
-    toml_password = section.get("password")
-
-    env_username = environ.get("ONLEIHARR_EXTERNAL_USERNAME")
-    env_password = environ.get("ONLEIHARR_EXTERNAL_PASSWORD")
-
-    username = env_username if env_username is not None else toml_username
-    password = env_password if env_password is not None else toml_password
-
-    username = _optional_str(username)
-    password = _optional_str(password)
+    username = _optional_str(
+        environ.get("ONLEIHARR_EXTERNAL_USERNAME", section.get("username"))
+    )
+    password = environ.get("ONLEIHARR_EXTERNAL_PASSWORD", section.get("password"))
+    password = password if password and password.strip() else None
 
     if auto_login and (not username or not password):
         raise ConfigError(
