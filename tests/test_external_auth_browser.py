@@ -152,3 +152,50 @@ def test_bad_form(
         "dummy-secret"
         not in "".join(traceback.format_exception(error.value)) + caplog.text
     )
+
+
+def test_http_redirect_cannot_consume_code(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A real 302 must be intercepted before the callback server sees the code."""
+    from onleiharr import auth
+
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            requests.append(self.path)
+            if self.path == "/start":
+                self.send_response(302)
+                self.send_header("Location", "/?code=one-time&state=test-state")
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+            self.wfile.write(b"<script>fetch('/redeem')</script>")
+
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        origin = f"http://127.0.0.1:{server.server_port}"
+
+        def exchange(
+            client: OnleiheClient, *, callback_url: str, **kwargs: str
+        ) -> auth.SessionState:
+            assert callback_url == origin + "/?code=one-time&state=test-state"
+            return auth.SessionState(access_token="ok")
+
+        # Only the final exchange is simulated because real Onleihe requires HTTPS.
+        monkeypatch.setattr(auth, "_complete_external_login", exchange)
+        try:
+            with OnleiheClient(host="library.invalid") as client:
+                session = _run_external_login_browser(
+                    origin + "/start", origin, "test-state", True, 10, client=client
+                )
+            assert session.access_token == "ok"
+        finally:
+            server.shutdown()
+            thread.join()
+    assert [path for path in requests if path != "/favicon.ico"] == ["/start"]

@@ -130,7 +130,8 @@ def test_browser_intercepts_only_correct_callback(
 
     def handle(current: MagicMock) -> None:
         current.goto.assert_called_once()
-        intercept = current.route.call_args.args[1]
+        session = current.context.new_cdp_session.return_value
+        intercept = session.on.call_args.args[1]
         for url in (
             "https://other.invalid/?code=unrelated",
             REDIRECT + "/asset?error=irrelevant",
@@ -138,15 +139,15 @@ def test_browser_intercepts_only_correct_callback(
             "http://library.invalid/?code=insecure",
             REDIRECT + ":invalid/?code=invalid",
         ):
-            route = Mock()
-            route.request.url = url
-            intercept(route)
-            route.continue_.assert_called_once()
-            route.abort.assert_not_called()
-        callback = Mock()
-        callback.request.url = CALLBACK
-        intercept(callback)
-        callback.abort.assert_called_once()
+            intercept({"requestId": "other", "request": {"url": url}})
+            session.send.assert_called_with(
+                "Fetch.continueRequest", {"requestId": "other"}
+            )
+        intercept({"requestId": "callback", "request": {"url": CALLBACK}})
+        session.send.assert_called_with(
+            "Fetch.fulfillRequest",
+            {"requestId": "callback", "responseCode": 200, "body": ""},
+        )
 
     handler = Mock(side_effect=handle)
     assert login(handler).access_token == "ok"
@@ -173,7 +174,10 @@ def test_navigation_redirect_observed_before_page_changes(
     login, _, page, client = browser_login
 
     def redirect(url: str, **kwargs: object) -> None:
-        page.on.call_args.args[1](Mock(url=CALLBACK))
+        session = page.context.new_cdp_session.return_value
+        session.on.call_args.args[1](
+            {"requestId": "redirect", "request": {"url": CALLBACK}}
+        )
 
     page.goto.side_effect = redirect
     handler = Mock()

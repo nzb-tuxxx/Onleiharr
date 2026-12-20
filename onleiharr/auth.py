@@ -8,14 +8,14 @@ import tempfile
 import time
 from dataclasses import asdict
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING, Any, Callable
 from urllib.parse import parse_qs, urlsplit
 
 from onleiharr._vendor.onleihe import OnleiheAuthError, OnleiheClient, SessionState
 from onleiharr.external_auth import get_login_handler, login_origin
 
 if TYPE_CHECKING:
-    from playwright.sync_api import Page, PlaywrightContextManager, Request, Route
+    from playwright.sync_api import Page, PlaywrightContextManager
 
 
 def _load_sync_playwright() -> Callable[[], PlaywrightContextManager] | None:
@@ -134,26 +134,21 @@ def _run_external_login_browser(
 
     callback_url: str | None = None
 
-    def intercept(route: Route) -> None:
+    def intercept(event: dict[str, Any]) -> None:
         nonlocal callback_url
-        candidate = route.request.url
-        if route.request.is_navigation_request() and _is_callback(
-            candidate, redirect_url
-        ):
+        request_id = event["requestId"]
+        candidate = event["request"]["url"]
+        if not _is_callback(candidate, redirect_url):
+            session.send("Fetch.continueRequest", {"requestId": request_id})
+            return
+        # A local empty response lets navigation finish without sending the
+        # one-time code to the web app or running its JavaScript.
+        if callback_url is None:
             callback_url = candidate
-            route.abort()
-        else:
-            route.continue_()
-
-    def observe_redirect(request: Request) -> None:
-        # Playwright routes only the first URL in an HTTP redirect chain.
-        nonlocal callback_url
-        if (
-            request.redirected_from is not None
-            and request.is_navigation_request()
-            and _is_callback(request.url, redirect_url)
-        ):
-            callback_url = request.url
+        session.send(
+            "Fetch.fulfillRequest",
+            {"requestId": request_id, "responseCode": 200, "body": ""},
+        )
 
     deadline = time.monotonic() + timeout_secs
 
@@ -177,9 +172,18 @@ def _run_external_login_browser(
                     "or run 'python -m playwright install chromium'."
                 ) from None
             try:
-                page = browser.new_page()
-                page.route("**/*", intercept)
-                page.on("request", observe_redirect)
+                page = browser.new_page(service_workers="block")
+                # Unlike page.route(), Chromium Fetch pauses each HTTP redirect.
+                session = page.context.new_cdp_session(page)
+                session.on("Fetch.requestPaused", intercept)
+                session.send(
+                    "Fetch.enable",
+                    {
+                        "patterns": [
+                            {"resourceType": "Document", "requestStage": "Request"}
+                        ]
+                    },
+                )
                 try:
                     page.goto(authorization_url, timeout=remaining_ms())
                 except Exception:
