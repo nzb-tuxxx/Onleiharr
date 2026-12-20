@@ -1,11 +1,11 @@
 # Onleiharr
 
+[![CI](https://github.com/nzb-tuxxx/Onleiharr/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/nzb-tuxxx/Onleiharr/actions/workflows/ci.yml)
+
 > [!WARNING]
-> **Onleiharr 0.3 is a Public Beta for Onleihe v3 only.**
->
-> Install the 0.3 beta only if your Onleihe account/library already uses Onleihe v3. The beta can still contain bugs; please report issues at <https://github.com/nzb-tuxxx/Onleiharr/issues>.
->
-> Onleihe v2 users should stay on the latest stable v2-compatible release. Install the Onleihe v3 beta using the exact version `0.3.0b4`; do not enable pre-releases globally because that can also select incompatible pre-release dependencies.
+> **Onleiharr 0.3.0 and later require Onleihe v3.**
+> If your library still uses Onleihe v2, stay on the last compatible release with
+> `pipx install --force 'onleiharr==0.2.1'`. Avoid upgrading until your library migrates.
 
 Onleiharr watches Onleihe v3 products, product series, and category searches, sends notifications for new media, and can auto-lend/reserve matching items. The Onleihe v3 API client is vendored under `onleiharr/_vendor/onleihe`; no separate `onleihe` PyPI package is required.
 
@@ -19,18 +19,15 @@ Onleiharr watches Onleihe v3 products, product series, and category searches, se
 ## Installation
 Requirements: Python 3.10+.
 
-Stable / Onleihe v2-compatible:
-- `pipx install onleiharr`
-- `pipx upgrade onleiharr`
-- `onleiharr --version`
+For Onleihe v3, install the stable release with `pipx install onleiharr`.
+Use `pipx upgrade onleiharr` to upgrade and `onleiharr --version` to check the
+installed version. If you previously pinned a beta, replace it with
+`pipx install --force onleiharr`. With pip, use `python -m pip install --upgrade onleiharr`.
 
-Public Beta / Onleihe v3:
-- pipx install or replacement: `pipx install --force 'onleiharr==0.3.0b4'`
-- pip install: `pip install 'onleiharr==0.3.0b4'`
-- pip upgrade: `pip install --upgrade 'onleiharr==0.3.0b4'`
-- `onleiharr --version`
-
-Before starting the 0.3 beta after upgrading from a v2-compatible Onleiharr release, move or remove your old config file. The old v2 config format is not compatible with 0.3 because watches now use Onleihe v3 product/category IDs instead of legacy URLs. On first start, Onleiharr can create a new config with the interactive wizard; alternatively run `onleiharr --init-config` and choose the dummy config template.
+**Migrating from Onleihe v2** — Back up and move your old config before
+starting Onleiharr 0.3.0. The v3 configuration uses product and category IDs
+instead of legacy URLs. On first start, follow the interactive wizard or run
+`onleiharr --init-config` and choose the dummy config template.
 
 From source:
 - `pip install -r requirements.txt`
@@ -203,8 +200,42 @@ build context and image layers.
 
 ## Development
 - Smoke: `python -m py_compile onleiharr/*.py onleiharr/_vendor/onleihe/*.py main.py`
-- Tests: `pytest`
-- Build: `python -m build --no-isolation`
+- Install test and build tools in a virtual environment with `python -m pip install -e '.[test]' build twine`.
+- Run the CI tests with `python -m pytest -m 'not private_live and not invasive_live'`.
+- Build in a clean checkout with `python -m build` and check both distributions with `python -m twine check --strict dist/*`.
+
+### Test a CI build
+
+[CI runs](https://github.com/nzb-tuxxx/Onleiharr/actions/workflows/ci.yml) test
+Python 3.10 through 3.14 on PRs targeting `main`, pushes to `main` and manual
+runs. Sign in to GitHub and open a run's summary. Download the wheel or the
+source distribution directly within 30 days. Check the test results separately,
+since the build runs in parallel. Only install code you trust.
+
+A PR wheel identifies the PR and the tested merge commit. For example, use the
+actual downloaded filename in place of the sample below.
+
+```bash
+pipx install --suffix=-ci --force ./onleiharr-0.3.1.dev2+pr42.g9876543-py3-none-any.whl
+onleiharr-ci --version
+```
+
+The suffix keeps the test executable separate. Use `-c` with a separate config
+when testing account operations. Remove the test installation with
+`pipx uninstall onleiharr-ci`.
+
+### Publish a release
+
+Once CI passes on `main`, open [GitHub Releases](https://github.com/nzb-tuxxx/Onleiharr/releases/new).
+Create a new tag targeting `main` and generate the release notes. Use
+`v0.3.0` for the first stable v3 release. For a future beta or release candidate,
+use a tag such as `v0.4.0b1` or `v0.4.0rc1` and select **Set as a pre-release**.
+
+**Publish release** triggers CI and automatically uploads the checked wheel
+and source distribution to PyPI. A draft or a tag push alone does not publish.
+Check the workflow result and the [PyPI files](https://pypi.org/project/onleiharr/#files).
+If validation fails, the GitHub release remains visible. Retry transient errors
+in Actions and use a new version for code corrections.
 
 ## Runtime Behavior
 - First poll primes the in-memory cache without sending new-media notifications.

@@ -1,0 +1,120 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.10', '3.11', '3.12', '3.13', '3.14']
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - run: python -m pip install -e '.[test]'
+      - run: python -m pytest -m 'not private_live and not invasive_live'
+
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.14'
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - run: python -m pip install build twine setuptools-scm packaging
+      - name: Identify pull request build
+        if: github.event_name == 'pull_request'
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          version=$(python -m setuptools_scm)
+          echo "SETUPTOOLS_SCM_PRETEND_VERSION=${version%%+*}+pr${PR_NUMBER}.g$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
+      - run: python -m build
+      - run: python -m twine check --strict dist/*
+      - name: Check package contents and version
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          PRERELEASE: ${{ github.event.release.prerelease }}
+        run: python .github/scripts/check_dist.py
+      - name: Smoke test installed wheel
+        run: |
+          python -m venv "$RUNNER_TEMP/smoke"
+          source "$RUNNER_TEMP/smoke/bin/activate"
+          python -m pip install dist/*.whl
+          cd "$RUNNER_TEMP"
+          python -c "import onleiharr._vendor.onleihe"
+          onleiharr --help
+          test "$(onleiharr --version)" = "$PACKAGE_VERSION"
+      - name: Upload wheel
+        id: wheel
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ${{ env.WHEEL_FILE }}
+          path: dist/${{ env.WHEEL_FILE }}
+          archive: false
+          overwrite: true
+          retention-days: 30
+          if-no-files-found: error
+      - name: Upload source distribution
+        id: source
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ${{ env.SOURCE_FILE }}
+          path: dist/${{ env.SOURCE_FILE }}
+          archive: false
+          overwrite: true
+          retention-days: 30
+          if-no-files-found: error
+      - name: Summarize build
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          WHEEL_URL: ${{ steps.wheel.outputs.artifact-url }}
+          SOURCE_URL: ${{ steps.source.outputs.artifact-url }}
+        run: |
+          {
+            echo "## Onleiharr $PACKAGE_VERSION"
+            if [[ -n "$PR_TITLE" ]]; then
+              printf '    %s\n\n' "$PR_TITLE"
+            fi
+            echo "Commit $GITHUB_SHA"
+            echo
+            echo "[Wheel]($WHEEL_URL) · [Source]($SOURCE_URL)"
+            echo
+            printf '`pipx install --suffix=-ci --force ./%s`\n' "$WHEEL_FILE"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  passed:
+    name: CI passed
+    needs: [test, build]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - run: test "${{ needs.test.result }}" = success && test "${{ needs.build.result }}" = success
