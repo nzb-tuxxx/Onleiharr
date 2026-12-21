@@ -17,18 +17,17 @@ from onleiharr._vendor.onleihe import (
     ProductDetails,
     SearchResultPage,
 )
+from onleiharr.notifications import format_message, send_notification
 from onleiharr.cli import (
     WatchedMedia,
     build_apprise,
     fetch_all_watched_media,
     fetch_category_watch_media,
     fetch_product_watch_media,
-    format_message,
     lend_failure_allows_reserve,
     matches_filter,
     maybe_lend_or_reserve,
     normalize_product_watch_ids,
-    notify,
     process_my_media_downloads,
 )
 from onleiharr.config import AppConfig, ExternalAuthConfig, NotificationConfig, WatchCategory
@@ -309,7 +308,7 @@ def test_notify_sends_cover_to_image_only_target_when_file_attachment_exists(tmp
     server = Server()
     apobj = Apprise(server)
 
-    notify(
+    send_notification(
         apobj,
         "message",
         attachments=[attachment],
@@ -350,7 +349,7 @@ def test_notify_preserves_file_attachment_for_general_attachment_target(tmp_path
     server = Server()
     apobj = Apprise(server)
 
-    notify(
+    send_notification(
         apobj,
         "message",
         attachments=[attachment],
@@ -377,7 +376,8 @@ def test_external_auth_notification_contains_renewal_commands(tmp_path):
     apobj = Apprise()
     config = SimpleNamespace(config_path=tmp_path / "onleiharr.toml")
 
-    cli.notify_external_auth_required(apobj, config)  # type: ignore[arg-type]
+    with cli.forward_logs(apobj, "CRITICAL"):
+        cli.notify_external_auth_required(apobj, config)
 
     assert apobj.calls[0]["title"] == "Onleiharr: Anmeldung erneuern"
     assert f"onleiharr --login -c {tmp_path / 'onleiharr.toml'}" in apobj.calls[0]["body"]
@@ -407,7 +407,7 @@ def test_notify_uses_cover_for_general_target_when_no_file_attachment():
     server = Server()
     apobj = Apprise(server)
 
-    notify(apobj, "message", image_urls=["https://static.example/cover.jpg"])  # type: ignore[arg-type]
+    send_notification(apobj, "message", image_urls=["https://static.example/cover.jpg"])  # type: ignore[arg-type]
 
     assert server.calls == [
         {
@@ -441,7 +441,7 @@ def test_notify_omits_cover_url_when_attachments_are_unsupported():
     server = Server()
     apobj = Apprise(server)
 
-    notify(apobj, "message", image_urls=["https://static.example/cover.jpg"])  # type: ignore[arg-type]
+    send_notification(apobj, "message", image_urls=["https://static.example/cover.jpg"])  # type: ignore[arg-type]
 
     assert server.calls == [{"title": "Onleihe: New media", "body": "message"}]
 
@@ -451,7 +451,7 @@ def test_notify_reports_failed_aggregate_delivery():
         def notify(self, **kwargs):
             return False
 
-    assert notify(Apprise(), "message") is False  # type: ignore[arg-type]
+    assert send_notification(Apprise(), "message") is False  # type: ignore[arg-type]
 
 
 def test_category_watch_filters_by_keywords():
@@ -557,7 +557,7 @@ def test_run_loop_checks_maintenance_after_poll_error_and_retries(monkeypatch):
             watch_product_ids=[],
             watch_categories=[],
         ),
-        notification=SimpleNamespace(test_notification=False),
+        notification=NotificationConfig([], None, False),
         gourou=SimpleNamespace(lendings_poll_interval_secs=0.0),
         external_auth=ExternalAuthConfig(),
     )
@@ -606,7 +606,7 @@ def test_run_loop_retries_startup_error_during_maintenance(monkeypatch):
             watch_product_ids=[],
             watch_categories=[],
         ),
-        notification=SimpleNamespace(test_notification=False),
+        notification=NotificationConfig([], None, False),
         gourou=SimpleNamespace(lendings_poll_interval_secs=0.0),
         external_auth=ExternalAuthConfig(),
     )
@@ -655,7 +655,7 @@ def test_run_loop_recovers_upa_authentication_once(monkeypatch):
             watch_product_ids=[],
             watch_categories=[],
         ),
-        notification=SimpleNamespace(test_notification=False),
+        notification=NotificationConfig([], None, False),
         gourou=SimpleNamespace(lendings_poll_interval_secs=0.0),
         external_auth=ExternalAuthConfig(),
     )
@@ -695,7 +695,7 @@ def test_run_loop_upa_exits_after_one_recovery_attempt(monkeypatch):
             watch_product_ids=[],
             watch_categories=[],
         ),
-        notification=SimpleNamespace(test_notification=False),
+        notification=NotificationConfig([], None, False),
         gourou=SimpleNamespace(lendings_poll_interval_secs=0.0),
         external_auth=ExternalAuthConfig(max_login_attempts=99),
     )
@@ -738,7 +738,7 @@ def test_run_loop_resets_auth_recovery_after_successful_cycle(monkeypatch):
             watch_product_ids=[],
             watch_categories=[],
         ),
-        notification=SimpleNamespace(test_notification=False),
+        notification=NotificationConfig([], None, False),
         gourou=SimpleNamespace(lendings_poll_interval_secs=0.0),
         external_auth=ExternalAuthConfig(),
     )
@@ -788,7 +788,7 @@ def test_run_loop_propagates_failed_upa_relogin(monkeypatch):
             watch_product_ids=[],
             watch_categories=[],
         ),
-        notification=SimpleNamespace(test_notification=False),
+        notification=NotificationConfig([], None, False),
         gourou=SimpleNamespace(lendings_poll_interval_secs=0.0),
         external_auth=ExternalAuthConfig(),
     )
@@ -836,7 +836,7 @@ def test_run_loop_keeps_open_id_manual_recovery(monkeypatch):
             watch_product_ids=[],
             watch_categories=[],
         ),
-        notification=SimpleNamespace(test_notification=False),
+        notification=NotificationConfig([], None, False),
         gourou=SimpleNamespace(lendings_poll_interval_secs=0.0),
         external_auth=ExternalAuthConfig(),
     )
@@ -942,7 +942,7 @@ def test_run_loop_keeps_healthy_watches_active_and_primes_recovered_watch(monkey
             watch_product_ids=[],
             watch_categories=[],
         ),
-        notification=SimpleNamespace(test_notification=False),
+        notification=NotificationConfig([], None, False),
         gourou=SimpleNamespace(lendings_poll_interval_secs=0.0),
         external_auth=ExternalAuthConfig(),
     )
@@ -1010,7 +1010,7 @@ def test_run_loop_retries_transient_media_handling_error(monkeypatch):
             watch_product_ids=[],
             watch_categories=[],
         ),
-        notification=SimpleNamespace(test_notification=False),
+        notification=NotificationConfig([], None, False),
         gourou=SimpleNamespace(lendings_poll_interval_secs=0.0),
         external_auth=ExternalAuthConfig(),
     )
@@ -1084,7 +1084,7 @@ def test_run_loop_retries_notification_without_repeating_lend(monkeypatch):
             watch_product_ids=[],
             watch_categories=[],
         ),
-        notification=SimpleNamespace(test_notification=False),
+        notification=NotificationConfig([], None, False),
         gourou=SimpleNamespace(lendings_poll_interval_secs=0.0),
         external_auth=ExternalAuthConfig(),
     )
@@ -1345,7 +1345,6 @@ def test_build_apprise_returns_none_without_targets():
             urls=[],
             apprise_config_path=None,
             test_notification=False,
-            email=None,
         )
     )
 
@@ -1535,7 +1534,7 @@ def test_install_user_systemd_uses_explicit_watch_command(tmp_path, monkeypatch)
 def test_implicit_watcher_warns_but_explicit_watch_does_not(tmp_path, monkeypatch, caplog):
     config = SimpleNamespace(
         general=SimpleNamespace(poll_interval_secs=300.0, watch_product_ids=[], watch_categories=[]),
-        notification=SimpleNamespace(test_notification=False),
+        notification=NotificationConfig([], None, False),
         config_path=tmp_path / "config.toml",
     )
     monkeypatch.setattr(cli, "ensure_config_or_exit", lambda *args, **kwargs: None)

@@ -5,6 +5,7 @@ import math
 import os
 import sys
 from dataclasses import dataclass, field
+from logging import getLogger
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
@@ -18,6 +19,9 @@ except ModuleNotFoundError:  # pragma: no cover
         tomllib = None  # type: ignore[assignment]
 
 
+logger = getLogger(__name__)
+NOTIFICATION_EVENTS = frozenset({"new_media", "my_media_download"})
+LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
 DEFAULT_FILENAME = "onleiharr.toml"
 DEFAULT_CATEGORY_SORT_FIELD = "licence.stockChangedTimestamp"
 KEYWORD_MATCH_CONTAINS = "contains"
@@ -56,7 +60,8 @@ class NotificationConfig:
     urls: list[str]
     apprise_config_path: Path | None
     test_notification: bool
-    email: str | None
+    events: frozenset[str] = NOTIFICATION_EVENTS
+    log_level: str = "CRITICAL"
 
 
 @dataclass
@@ -69,7 +74,6 @@ class GourouConfig:
     remove_drm: bool
     remove_drm_ack: str | None
     lendings_poll_interval_secs: float
-    lendings_notify: bool
 
 
 @dataclass
@@ -107,7 +111,7 @@ class ConfigError(Exception):
 TOP_LEVEL_KEYS = {"general", "watch_categories", "notification", "credentials", "gourou", "external_auth"}
 SECTION_KEYS = {
     "general": {"poll_interval_secs", "watch_product_ids", "keyword_match_mode"},
-    "notification": {"urls", "apprise_config_path", "test_notification", "email"},
+    "notification": {"urls", "apprise_config_path", "test_notification", "events", "log_level", "email"},
     "credentials": {
         "username",
         "password",
@@ -204,8 +208,11 @@ keywords = [
 #   "pover://{user_key}@{app_token}/?format=html&priority=-1",
 # ]
 # apprise_config_path = "apprise.yml"
+# Use [] to disable media notifications.
+events = ["new_media", "my_media_download"]
+# OFF, CRITICAL, ERROR, WARNING, INFO, DEBUG
+log_level = "CRITICAL"
 test_notification = false
-email = ""
 
 [gourou]
 # bin_dir = "~/bin"
@@ -216,7 +223,6 @@ download_permissions = "0644"
 # remove_drm = false
 # remove_drm_ack = "I_UNDERSTAND"
 # lendings_poll_interval_secs = 21600.0
-# lendings_notify = true
 
 [credentials]
 host = "niedersachsen.onleihe.de"
@@ -263,9 +269,35 @@ def load_config(path: Path, env: os._Environ[str] | None = None) -> AppConfig:
     apprise_urls = _env_list(environ.get("ONLEIHARR_APPRISE_URLS")) or _string_list(
         notification_section.get("urls")
     )
-    apprise_value = environ.get("ONLEIHARR_APPRISE_CONFIG") or notification_section.get("apprise_config_path")
-    apprise_path = _resolve_optional_path_value(str(apprise_value), base=path.parent) if apprise_value else None
-    email = environ.get("ONLEIHARR_EMAIL") or notification_section.get("email") or None
+    apprise_value = environ.get("ONLEIHARR_APPRISE_CONFIG") or notification_section.get(
+        "apprise_config_path"
+    )
+    apprise_path = (
+        _resolve_optional_path_value(str(apprise_value), base=path.parent)
+        if apprise_value
+        else None
+    )
+    if _optional_str(
+        environ.get("ONLEIHARR_EMAIL") or notification_section.get("email")
+    ):
+        logger.warning(
+            "notification.email and ONLEIHARR_EMAIL are unused. Configure email via Apprise URLs."
+        )
+    events = _notification_events(notification_section, gourou_section, environ)
+    log_level = (
+        str(
+            environ.get(
+                "ONLEIHARR_NOTIFICATION_LOG_LEVEL",
+                notification_section.get("log_level", "CRITICAL"),
+            )
+        )
+        .strip()
+        .upper()
+    )
+    if log_level not in (*LOG_LEVELS, "OFF"):
+        raise ConfigError(
+            "Invalid notification.log_level. Expected OFF, CRITICAL, ERROR, WARNING, INFO or DEBUG."
+        )
 
     test_notification_env = environ.get("ONLEIHARR_TEST_NOTIFICATION")
     test_notification = (
@@ -289,13 +321,45 @@ def load_config(path: Path, env: os._Environ[str] | None = None) -> AppConfig:
             urls=apprise_urls,
             apprise_config_path=apprise_path,
             test_notification=test_notification,
-            email=str(email).strip() if email else None,
+            events=events,
+            log_level=log_level,
         ),
         credentials=credentials,
         gourou=gourou,
         external_auth=external_auth,
         config_path=path,
     )
+
+
+def _notification_events(
+    section: dict[str, Any], gourou: dict[str, Any], environ: os._Environ[str]
+) -> frozenset[str]:
+    legacy = environ.get("ONLEIHARR_GOUROU_LENDINGS_NOTIFY")
+    if legacy is not None or "lendings_notify" in gourou:
+        logger.warning(
+            "gourou.lendings_notify and ONLEIHARR_GOUROU_LENDINGS_NOTIFY are deprecated. "
+            "Use notification.events or ONLEIHARR_NOTIFICATION_EVENTS."
+        )
+    raw = environ.get("ONLEIHARR_NOTIFICATION_EVENTS")
+    if raw is not None:
+        events = _env_list(raw)
+    elif "events" in section:
+        events = section["events"]
+    else:
+        enabled = (
+            _env_bool(legacy)
+            if legacy is not None
+            else gourou.get("lendings_notify", True)
+        )
+        return NOTIFICATION_EVENTS if enabled else frozenset({"new_media"})
+    if not isinstance(events, list) or any(
+        not isinstance(event, str) or event not in NOTIFICATION_EVENTS
+        for event in events
+    ):
+        raise ConfigError(
+            "notification.events must be a list containing only new_media and my_media_download."
+        )
+    return frozenset(events)
 
 
 def _load_credentials(
@@ -500,7 +564,6 @@ def _load_gourou(section: dict[str, Any], environ: os._Environ[str], *, base: Pa
     timeout = _env_float(environ.get("ONLEIHARR_GOUROU_TIMEOUT"))
     remove_drm_env = environ.get("ONLEIHARR_GOUROU_REMOVE_DRM")
     lendings_poll_interval_env = _env_float(environ.get("ONLEIHARR_GOUROU_LENDINGS_POLL_INTERVAL"))
-    lendings_notify_env = environ.get("ONLEIHARR_GOUROU_LENDINGS_NOTIFY")
 
     return GourouConfig(
         bin_dir=_resolve_optional_path_value(
@@ -531,11 +594,6 @@ def _load_gourou(section: dict[str, Any], environ: os._Environ[str], *, base: Pa
             lendings_poll_interval_env
             if lendings_poll_interval_env is not None
             else section.get("lendings_poll_interval_secs", 21600.0)
-        ),
-        lendings_notify=(
-            _env_bool(lendings_notify_env)
-            if lendings_notify_env is not None
-            else bool(section.get("lendings_notify", True))
         ),
     )
 

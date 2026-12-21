@@ -131,6 +131,65 @@ download_permissions = "0600"
     assert config.gourou.download_permissions == 0o640
 
 
+@pytest.mark.parametrize(
+    ("settings", "env", "expected"),
+    [
+        ("", {}, {"new_media", "my_media_download"}),
+        ("events = []", {}, set()),
+        ('events = ["my_media_download"]', {}, {"my_media_download"}),
+        ("", {"ONLEIHARR_NOTIFICATION_EVENTS": ""}, set()),
+        (
+            "events = []",
+            {"ONLEIHARR_NOTIFICATION_EVENTS": "new_media,my_media_download"},
+            {"new_media", "my_media_download"},
+        ),
+        ("[gourou]\nlendings_notify = false", {}, {"new_media"}),
+        ("", {"ONLEIHARR_GOUROU_LENDINGS_NOTIFY": "false"}, {"new_media"}),
+        (
+            'events = ["my_media_download"]\n[gourou]\nlendings_notify = false',
+            {"ONLEIHARR_GOUROU_LENDINGS_NOTIFY": "false"},
+            {"my_media_download"},
+        ),
+    ],
+)
+def test_notification_events(
+    tmp_path: Path, settings: str, env: dict, expected: set
+) -> None:
+    body = base_config().replace('urls = ["json://localhost"]', settings)
+    config = load_config(write_config(tmp_path, body), env=env)
+    assert config.notification.events == expected
+    assert config.notification.log_level == "CRITICAL"
+
+
+@pytest.mark.parametrize(
+    "setting", ['events = ["typo"]', 'events = "new_media"', 'log_level = "ALL"']
+)
+def test_invalid_notification_settings(tmp_path: Path, setting: str) -> None:
+    body = base_config().replace("[notification]", "[notification]\n" + setting)
+    with pytest.raises(ConfigError, match="notification"):
+        load_config(write_config(tmp_path, body), env={})
+
+
+def test_notification_migration(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    body = base_config().replace(
+        "[notification]", '[notification]\nlog_level = "OFF"\nemail = ""'
+    )
+    path = write_config(tmp_path, body)
+    assert load_config(path, env={}).notification.log_level == "OFF"
+    assert "notification.email" not in caplog.text
+    env = {
+        "ONLEIHARR_EMAIL": "private@example.org",
+        "ONLEIHARR_GOUROU_LENDINGS_NOTIFY": "false",
+        "ONLEIHARR_NOTIFICATION_LOG_LEVEL": "warning",
+    }
+    assert load_config(path, env=env).notification.log_level == "WARNING"
+    assert "notification.email" in caplog.text
+    assert "private@example.org" not in caplog.text
+    assert "gourou.lendings_notify" in caplog.text
+
+
 def test_load_config_allows_no_notification_targets_and_no_watches(tmp_path: Path):
     body = """
 [general]
