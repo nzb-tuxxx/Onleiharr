@@ -5,6 +5,7 @@ import sys
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import onleiharr.cli as cli
 import pytest
@@ -1412,7 +1413,7 @@ def test_invalid_config_interactive_decline_keeps_file(tmp_path, monkeypatch):
     monkeypatch.setattr(sys, "stdin", TtyStringIO("\n"))
     monkeypatch.setattr(sys, "stdout", TtyStringIO())
 
-    assert cli.main(["--once", "-c", str(config_path)]) == 1
+    assert cli.main(["watch", "--once", "-c", str(config_path)]) == 1
     assert called is False
     assert config_path.exists()
 
@@ -1453,7 +1454,7 @@ password = "secret"
     monkeypatch.setattr(sys, "stdin", TtyStringIO("y\n"))
     monkeypatch.setattr(sys, "stdout", TtyStringIO())
 
-    assert cli.main(["--once", "-c", str(config_path)]) == 0
+    assert cli.main(["watch", "--once", "-c", str(config_path)]) == 0
     assert run_called is True
     assert "watch_product_ids = []" in config_path.read_text(encoding="utf-8")
 
@@ -1472,7 +1473,7 @@ def test_invalid_config_non_interactive_does_not_delete(tmp_path, monkeypatch):
     monkeypatch.setattr(sys, "stdin", io.StringIO(""))
     monkeypatch.setattr(sys, "stdout", io.StringIO())
 
-    assert cli.main(["--once", "-c", str(config_path)]) == 1
+    assert cli.main(["watch", "--once", "-c", str(config_path)]) == 1
     assert called is False
     assert config_path.exists()
 
@@ -1496,9 +1497,10 @@ def watched_media(*, product_id: str, available: bool) -> WatchedMedia:
 
 
 def test_parse_args_supports_explicit_watch_and_download_commands():
-    watch = cli.parse_args(["-c", "config.toml", "watch", "--once"])
-    watch_with_leading_option = cli.parse_args(["--once", "watch"])
-    download = cli.parse_args(["download", "a" * 24, "-c", "config.toml"])
+    parser = cli.build_parser()
+    watch = parser.parse_args(["-c", "config.toml", "watch", "--once"])
+    watch_with_leading_option = parser.parse_args(["--once", "watch"])
+    download = parser.parse_args(["download", "a" * 24, "-c", "config.toml"])
 
     assert watch.command == "watch"
     assert watch.once is True
@@ -1520,28 +1522,55 @@ def test_install_user_systemd_uses_explicit_watch_command(tmp_path, monkeypatch)
     assert f"ExecStart=/usr/bin/onleiharr -c {tmp_path / 'onleiharr.toml'} watch" in unit
 
 
-def test_implicit_watcher_warns_but_explicit_watch_does_not(tmp_path, monkeypatch, caplog):
-    config = SimpleNamespace(
-        general=SimpleNamespace(poll_interval_secs=300.0, watch_product_ids=[], watch_categories=[]),
-        notification=SimpleNamespace(test_notification=False),
-        config_path=tmp_path / "config.toml",
-    )
-    monkeypatch.setattr(cli, "ensure_config_or_exit", lambda *args, **kwargs: None)
-    monkeypatch.setattr(cli, "load_config", lambda path: config)
-    monkeypatch.setattr(cli, "run_startup_checks", lambda config: None)
-    monkeypatch.setattr(cli, "run_loop", lambda config, args: None)
+@pytest.mark.parametrize("argv", [[], ["-c", "config.toml"], ["--once"]])
+def test_missing_command_shows_help_before_config(argv, monkeypatch, capsys) -> None:
+    monkeypatch.setattr(cli, "load_config", Mock(side_effect=AssertionError))
+    monkeypatch.setattr(cli, "run_first_start_wizard", Mock(side_effect=AssertionError))
 
-    with caplog.at_level("WARNING"):
-        assert cli.main(["-c", str(tmp_path / "config.toml")]) == 0
-    assert "without the 'watch' command is deprecated" in caplog.text
-    assert f"onleiharr --install-as-user-systemd -c {tmp_path / 'config.toml'}" in caplog.text
-    assert "systemctl --user daemon-reload" in caplog.text
-    assert "systemctl --user restart onleiharr" in caplog.text
+    assert cli.main(argv) == 0
+    output = capsys.readouterr()
+    assert "usage:" in output.out
+    assert "watch" in output.out
+    assert "download" in output.out
+    assert output.err == ""
 
-    caplog.clear()
-    with caplog.at_level("WARNING"):
-        assert cli.main(["watch", "-c", str(tmp_path / "config.toml")]) == 0
-    assert "without the 'watch' command is deprecated" not in caplog.text
+
+def test_bare_first_start_creates_config_then_shows_help(tmp_path, monkeypatch) -> None:
+    path = tmp_path / "onleiharr.toml"
+    monkeypatch.setenv("ONLEIHARR_CONFIG", str(path))
+    monkeypatch.setenv("TERM", "dumb")
+    monkeypatch.setattr(sys, "argv", ["onleiharr"])
+    monkeypatch.setattr(sys, "stdin", TtyStringIO("2\n"))
+    output = TtyStringIO()
+    monkeypatch.setattr(sys, "stdout", output)
+    monkeypatch.setattr(cli, "load_config", Mock(side_effect=AssertionError))
+
+    assert cli.main() == 0
+    assert path.is_file()
+    assert "Configuration successfully created." in output.getvalue()
+    assert "onleiharr watch" in output.getvalue()
+    assert "onleiharr download <PRODUCT_ID>" in output.getvalue()
+    assert "onleiharr --help" in output.getvalue()
+
+    help_output = TtyStringIO()
+    monkeypatch.setattr(sys, "stdout", help_output)
+    assert cli.main() == 0
+    assert "usage:" in help_output.getvalue()
+
+
+def test_explicit_help_skips_first_start(tmp_path, monkeypatch) -> None:
+    path = tmp_path / "onleiharr.toml"
+    monkeypatch.setenv("ONLEIHARR_CONFIG", str(path))
+    monkeypatch.setattr(sys, "stdin", TtyStringIO())
+    output = TtyStringIO()
+    monkeypatch.setattr(sys, "stdout", output)
+
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["--help"])
+
+    assert exc.value.code == 0
+    assert "usage:" in output.getvalue()
+    assert not path.exists()
 
 
 def test_parse_download_target_accepts_id_and_matching_url():
