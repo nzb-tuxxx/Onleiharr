@@ -16,7 +16,6 @@ def _config(tmp_path: Path) -> GourouConfig:
         remove_drm=False,
         remove_drm_ack=None,
         lendings_poll_interval_secs=0.0,
-        lendings_notify=False,
     )
 
 

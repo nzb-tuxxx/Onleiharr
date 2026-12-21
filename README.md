@@ -73,7 +73,7 @@ pipx inject onleiharr playwright
 # Arch Linux: sudo pacman -S chromium
 ```
 
-The watcher refreshes the cached Onleihe session automatically and atomically persists every renewed token. If the session can no longer be refreshed, Onleiharr sends an Apprise notification containing the exact `onleiharr --login -c ...` and systemd restart commands, then exits with an authentication error.
+The watcher refreshes the cached Onleihe session automatically and atomically persists every renewed token. If the session can no longer be refreshed, the watcher exits with an authentication error. The critical alert includes the exact `onleiharr --login -c ...` and systemd restart commands when Apprise log forwarding is enabled.
 
 For UPA libraries, the watcher instead attempts one fresh login and immediately retries the interrupted poll cycle. If that login or the retried cycle fails authentication again, Onleiharr exits with an authentication error so a user systemd unit can apply its `Restart=on-failure` policy. A successful full poll cycle resets this one-attempt recovery allowance.
 
@@ -111,8 +111,9 @@ keywords = ["python", "meinHobby"]
 urls = [
   "tgram://{bot_token}/{chat_id}/?format=html",
 ]
+events = ["new_media", "my_media_download"]
+log_level = "CRITICAL"
 test_notification = false
-email = ""
 
 [credentials]
 host = "niedersachsen.onleihe.de"
@@ -132,7 +133,6 @@ download_permissions = "0644"
 # remove_drm = false
 # remove_drm_ack = "I_UNDERSTAND"
 # lendings_poll_interval_secs = 21600.0
-# lendings_notify = true
 ```
 
 For an external-login library, the wizard writes `auth_type = "open_id"` and `session_path = "session.json"` instead of `username` and `password`.
@@ -153,13 +153,13 @@ Environment overrides:
 - `ONLEIHARR_LIBRARY_NAME`, `ONLEIHARR_LIBRARY_ID`
 - `ONLEIHARR_AUTH_TYPE`, `ONLEIHARR_SESSION_PATH`
 - `ONLEIHARR_WATCH_PRODUCT_IDS`
-- `ONLEIHARR_EMAIL`, `ONLEIHARR_APPRISE_URLS`, `ONLEIHARR_APPRISE_CONFIG`
+- `ONLEIHARR_APPRISE_URLS`, `ONLEIHARR_APPRISE_CONFIG`
 - `ONLEIHARR_POLL_INTERVAL`, `ONLEIHARR_TEST_NOTIFICATION`
 - `ONLEIHARR_GOUROU_BIN_DIR`, `ONLEIHARR_GOUROU_ADEPT_DIR`, `ONLEIHARR_GOUROU_DOWNLOAD_DIR`
 - `ONLEIHARR_GOUROU_DOWNLOAD_PERMISSIONS`, `ONLEIHARR_GOUROU_TIMEOUT`
 - `ONLEIHARR_GOUROU_REMOVE_DRM`, `ONLEIHARR_GOUROU_ACK_DRM`
 - `ONLEIHARR_GOUROU_LENDINGS_POLL_INTERVAL`
-- `ONLEIHARR_GOUROU_LENDINGS_NOTIFY`
+- `ONLEIHARR_NOTIFICATION_EVENTS`, `ONLEIHARR_NOTIFICATION_LOG_LEVEL`
 
 ## libgourou
 libgourou is optional. Onleiharr can notify and auto-lend/reserve without it, but downloads require `acsmdownloader`.
@@ -181,7 +181,29 @@ To enable DRM removal, set both:
 This is not legal advice. You are responsible for verifying whether DRM removal for personal use is lawful in your jurisdiction. See `DISCLAIMER.md`.
 
 ## Notifications
-Apprise URLs are configured in `[notification].urls`; legacy `apprise_config_path` is still accepted. Notification bodies use HTML formatting. Attachments are only sent when the Apprise target reports attachment support.
+Configure Apprise destinations once in `[notification].urls` or `apprise_config_path`. Use an Apprise mail URL for email. For alerts only when the watcher stops unexpectedly or needs intervention, keep your destinations and set these two keys under `[notification]`.
+
+```toml
+events = []
+log_level = "CRITICAL"
+```
+
+| Use case | `events` | `log_level` |
+| --- | --- | --- |
+| Both media notifications and critical alerts (default) | `["new_media", "my_media_download"]` | `"CRITICAL"` |
+| Include recoverable failures without media messages | `[]` | `"ERROR"` |
+| Only successful downloads from My Media | `["my_media_download"]` | `"OFF"` |
+| Newly watched items and critical alerts | `["new_media"]` | `"CRITICAL"` |
+
+`new_media` includes the result of automatic lending or reservation. `my_media_download` applies to subsequent downloads from the My Media poller. Both use HTML and attach files or covers when supported. Disabling an event leaves polling, lending, reservations and downloads active.
+
+The watcher forwards logs at or above the configured threshold. From most to least severe, use `CRITICAL` for fatal errors including failed authentication after recovery, `ERROR` for failed operations, `WARNING` for maintenance and recovery attempts, `INFO` for progress, or `DEBUG` for individual polls. `OFF` disables log forwarding. Verbose levels can report activity even with `events = []`. The console uses its own `--log-level`.
+
+Forwarding starts after configuration and Apprise initialization for `watch`, including `--once` and the deprecated implicit watcher. Manual commands stay local. Diagnostics omit tracebacks and mask nonnumeric arguments. Identical forwarded diagnostics are suppressed for 15 minutes within a run. Critical alerts bypass suppression. A service restart starts a new run.
+
+Use `onleiharr watch --test-notification --once` or set `test_notification = true` to send one test before login, regardless of filters or available media. The watcher then continues normally.
+
+`ONLEIHARR_NOTIFICATION_EVENTS` accepts a comma-separated list. An empty value disables both events. New environment settings override TOML. Legacy `gourou.lendings_notify` and `ONLEIHARR_GOUROU_LENDINGS_NOTIFY` select My Media notifications only when neither new event setting is present. Remove the unused `notification.email` and `ONLEIHARR_EMAIL` settings. They never configured a mail destination.
 
 ## Systemd
 - Install user unit: `onleiharr --install-as-user-systemd`
