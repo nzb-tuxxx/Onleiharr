@@ -40,8 +40,8 @@ From source:
 - `python3 -m onleiharr`
 
 ## Quick Start
-1. Run `onleiharr watch` in an interactive terminal. If no config exists, the first-start wizard opens.
-2. Select your library, validate your credentials, and add optional product/category watches.
+1. Run `onleiharr` in an interactive terminal. If no config exists, the first-start wizard opens.
+2. Select your library, validate your credentials, and add optional product/category watches. After saving, Onleiharr prints example commands and exits.
 3. Test once: `onleiharr watch --once`
 4. Run continuously: `onleiharr watch`
 
@@ -50,17 +50,15 @@ Manual downloads use the same config and login as the watcher:
 - Download one product: `onleiharr download 69b3ed6bc56755bf97cb3b9a`
 - Download from a product URL: `onleiharr download 'https://niedersachsen.onleihe.de/search/mediadetail?productId=69b3ed6bc56755bf97cb3b9a'`
 
-If the config is missing in an interactive terminal, the normal first-start wizard opens.
+With an existing config or in a non-interactive terminal, `onleiharr` displays CLI help.
+Use `onleiharr --help` to show help at any time.
 
-Running the watcher as bare `onleiharr` remains temporarily compatible but is deprecated and will be
-removed in a future release. Scripts and service units should use `onleiharr watch`.
-Re-running `onleiharr --install-as-user-systemd -c /path/to/onleiharr.toml` overwrites an existing
-user unit with the explicit command. Afterwards run `systemctl --user daemon-reload` and
-`systemctl --user restart onleiharr`.
+If you run `watch` or `download` in an interactive terminal without a config, the wizard
+opens first. After setup, Onleiharr continues with the requested command.
 
 Manual config setup:
 - Start the wizard explicitly: `onleiharr --init-config`
-- Disable the wizard for scripts/services: `onleiharr --no-wizard`
+- Disable the wizard for scripts/services: `onleiharr --no-wizard watch`
 - Renew an external-library login: `onleiharr --login`
 
 ### External library login (OpenID)

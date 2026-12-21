@@ -9,4 +9,4 @@ COPY --from=builder /wheels /tmp/wheels
 RUN pip install --no-cache-dir /tmp/wheels/*.whl && rm -rf /tmp/wheels
 VOLUME ["/config"]
 ENTRYPOINT ["onleiharr"]
-CMD ["-c", "/config/onleiharr.toml"]
+CMD ["-c", "/config/onleiharr.toml", "watch"]
