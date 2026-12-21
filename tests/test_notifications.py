@@ -118,7 +118,7 @@ def test_final_auth_failure(
     client.login.side_effect = OnleiheAuthError("private token")
     monkeypatch.setattr(cli, "create_onleihe_client", lambda config: client)
     with pytest.raises(OnleiheAuthError):
-        cli.run_loop(config, cli.parse_args(["watch", "--once"]))
+        cli.run_loop(config, cli.build_parser().parse_args(["watch", "--once"]))
     target.notify.assert_called_once()
     body = target.notify.call_args.kwargs["body"]
     assert "private token" not in body
@@ -135,7 +135,7 @@ def test_fatal_error_preserved(
 ) -> None:
     monkeypatch.setattr(cli, "_watch", Mock(side_effect=error("private")))
     with pytest.raises(error, match="private"):
-        cli.run_loop(config, cli.parse_args(["watch"]))
+        cli.run_loop(config, cli.build_parser().parse_args(["watch"]))
     target.notify.assert_called_once()
     assert target.notify.call_args.kwargs["title"] == "Onleiharr: CRITICAL"
     assert "private" not in target.notify.call_args.kwargs["body"]
@@ -148,7 +148,7 @@ def test_startup_test_before_login(
     config.notification.log_level = "OFF"
     config.notification.events = frozenset()
     config.notification.test_notification = not use_cli
-    args = cli.parse_args(["watch", "--test-notification"] if use_cli else ["watch"])
+    args = cli.build_parser().parse_args(["watch", "--test-notification"] if use_cli else ["watch"])
 
     def login(*args: object) -> None:
         target.notify.assert_called_once()
@@ -194,7 +194,7 @@ def test_failed_seed_and_acsm_propagate_auth(
     monkeypatch.setattr(cli, "create_onleihe_client", lambda config: client)
     monkeypatch.setattr(cli, "build_gourou_client", lambda config: Mock())
     with pytest.raises(OnleiheAuthError):
-        cli.run_loop(config, cli.parse_args(["watch", "--once"]))
+        cli.run_loop(config, cli.build_parser().parse_args(["watch", "--once"]))
     target.notify.assert_called_once()
     with pytest.raises(OnleiheAuthError):
         cli.download_acsm_with_gourou(
@@ -237,7 +237,7 @@ def test_silent_media_and_recovered_login(
     handle = Mock(wraps=cli.maybe_lend_or_reserve)
     monkeypatch.setattr(cli, "maybe_lend_or_reserve", handle)
     with pytest.raises(KeyboardInterrupt):
-        cli.run_loop(config, cli.parse_args(["watch"]))
+        cli.run_loop(config, cli.build_parser().parse_args(["watch"]))
     assert client.login.call_count == 2
     client.lend.assert_called_once_with("id")
     handle.assert_called_once()
@@ -295,7 +295,7 @@ def test_oidc_alert_after_last_attempt(
     monkeypatch.setattr(cli, "_automatic_login", login)
     monkeypatch.setattr(cli, "create_onleihe_client", lambda config: client)
     monkeypatch.setattr(cli, "build_gourou_client", lambda config: None)
-    args = cli.parse_args(["watch", "--once"])
+    args = cli.build_parser().parse_args(["watch", "--once"])
     if recover:
         cli.run_loop(config, args)
     else:

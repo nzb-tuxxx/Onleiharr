@@ -165,7 +165,7 @@ def _add_common_options(parser: argparse.ArgumentParser, *, suppress_defaults: b
     parser.add_argument("--version", action="version", version=load_version())
 
 
-def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Onleiharr watcher and auto-renter")
     _add_common_options(parser)
     parser.add_argument(
@@ -233,7 +233,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     download_parser = subparsers.add_parser("download", help="Download one Onleihe medium")
     _add_common_options(download_parser, suppress_defaults=True)
     download_parser.add_argument("target", help="Onleihe product ID or product URL")
-    return parser.parse_args(argv)
+
+    return parser
 
 
 def setup_logging(level: str) -> None:
@@ -256,6 +257,19 @@ def resolve_config_path(args: argparse.Namespace) -> Path:
     return default_config_path()
 
 
+def print_setup_instructions(path: Path) -> None:
+    command = f"onleiharr -c {shlex.quote(str(path))}"
+    print(
+        f"Config written to {path}\n\n"
+        "Next steps:\n"
+        f"  {command} watch --once\n"
+        f"  {command} --install-as-user-systemd\n"
+        "  systemctl --user daemon-reload\n"
+        "  systemctl --user enable --now onleiharr\n"
+        "  journalctl --user -u onleiharr -f"
+    )
+
+
 def ensure_config_or_exit(path: Path, *, allow_wizard: bool = True) -> None:
     if path.exists():
         return
@@ -266,6 +280,7 @@ def ensure_config_or_exit(path: Path, *, allow_wizard: bool = True) -> None:
             logger.info("Wizard interrupted; no config written.")
             sys.exit(1)
         if created:
+            print_setup_instructions(path)
             return
         logger.info("Wizard cancelled; no config written.")
         sys.exit(1)
@@ -1556,7 +1571,19 @@ def _watch(config: AppConfig, args: argparse.Namespace, apobj: apprise.Apprise |
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = parse_args(argv)
+    if argv is None:
+        argv = sys.argv[1:]
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    config_path = resolve_config_path(args)
+    interactive = sys.stdin.isatty() and sys.stdout.isatty()
+    first_start = not argv and interactive and not config_path.exists()
+    if args.command is None and not (
+        first_start or args.install_user_systemd or args.init_config or args.external_login
+    ):
+        parser.print_help()
+        return 0
+
     setup_logging(args.log_level)
     version = load_version()
     banner_lines = [
@@ -1568,29 +1595,39 @@ def main(argv: list[str] | None = None) -> int:
     ]
     for line in banner_lines:
         logger.info("%s", line)
-    config_path = resolve_config_path(args)
 
     if args.install_user_systemd:
         ensure_config_or_exit(config_path, allow_wizard=not args.no_wizard)
         install_user_systemd(config_path)
         return 0
 
-    if args.init_config:
+    if args.init_config or first_start:
         if config_path.exists():
-            if not (sys.stdin.isatty() and sys.stdout.isatty()):
+            if not interactive:
                 logger.error("Config already exists at %s; refusing to overwrite in non-interactive mode.", config_path)
                 return 1
             if not confirm_config_overwrite(config_path):
                 logger.info("Keeping existing config at %s.", config_path)
                 return 0
-        if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        if not interactive:
             logger.error("--init-config requires an interactive terminal.")
             return 1
         try:
-            return 0 if run_first_start_wizard(config_path, version=version) else 1
+            if not run_first_start_wizard(config_path, version=version):
+                return 1
         except KeyboardInterrupt:
             logger.info("Wizard interrupted; no config written.")
             return 1
+        if first_start:
+            print(
+                "Configuration successfully created.\n\n"
+                "Start the watcher:\n  onleiharr watch\n\n"
+                "Download a medium:\n  onleiharr download <PRODUCT_ID>\n\n"
+                "Show available commands:\n  onleiharr --help"
+            )
+        else:
+            print_setup_instructions(config_path)
+        return 0
 
     ensure_config_or_exit(config_path, allow_wizard=not args.no_wizard)
 
@@ -1614,7 +1651,7 @@ def main(argv: list[str] | None = None) -> int:
         if config.credentials.auth_type != "open_id":
             logger.error("--login requires credentials.auth_type = 'open_id'.")
             return 1
-        if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        if not interactive:
             logger.error("--login requires an interactive terminal.")
             return 1
         with create_onleihe_client(config) as client:
@@ -1645,18 +1682,6 @@ def main(argv: list[str] | None = None) -> int:
         except KeyboardInterrupt:
             logger.info("Download interrupted by user")
             return 1
-
-    if args.command is None:
-        reinstall_command = (
-            f"onleiharr --install-as-user-systemd -c {shlex.quote(str(config.config_path))}"
-        )
-        logger.warning(
-            "Starting the watcher without the 'watch' command is deprecated and will be removed "
-            "in a future release. Start it with 'onleiharr watch'. If this message comes from an "
-            "installed user service, update it with '%s', then run 'systemctl --user daemon-reload' "
-            "and 'systemctl --user restart onleiharr'.",
-            reinstall_command,
-        )
 
     logger.info(
         "Loaded config from %s with %d product watches and %d category watches.",

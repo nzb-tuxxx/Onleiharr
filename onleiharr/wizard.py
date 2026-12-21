@@ -226,7 +226,6 @@ class FirstStartWizard:
                     choice = self._line_start_choice()
                     if choice == "dummy":
                         ensure_default_config(self.path)
-                        self._print_next_steps()
                         return True
                     if choice != "wizard":
                         return False
@@ -310,7 +309,6 @@ class FirstStartWizard:
                     write_config_atomic(self.path, config)
                     if state.get("external_session") is not None:
                         save_session(default_session_path(self.path), state["external_session"])  # type: ignore[arg-type]
-                    self._print_next_steps()
                     return True
             except WizardBack:
                 step = max(0, step - 1)
@@ -326,7 +324,6 @@ class FirstStartWizard:
                     choice = self._curses_start_choice(screen)
                     if choice == "dummy":
                         ensure_default_config(self.path)
-                        self._curses_page(screen, self._next_steps_lines())
                         return True
                     if choice != "wizard":
                         return False
@@ -419,7 +416,6 @@ class FirstStartWizard:
                     write_config_atomic(self.path, config)
                     if state.get("external_session") is not None:
                         save_session(default_session_path(self.path), state["external_session"])  # type: ignore[arg-type]
-                    self._curses_page(screen, self._next_steps_lines())
                     return True
             except WizardBack:
                 step = max(0, step - 1)
@@ -640,24 +636,6 @@ class FirstStartWizard:
             remove_drm=remove_drm,
             remove_drm_ack="I_UNDERSTAND" if remove_drm else None,
         )
-
-    def _print_next_steps(self) -> None:
-        print()
-        print("\n".join(self._next_steps_lines()))
-
-    def _next_steps_lines(self) -> list[str]:
-        return [
-            f"Config written to {self.path}",
-            "",
-            "Next steps:",
-            f"  onleiharr -c {self.path} --once",
-            f"  onleiharr -c {self.path} --install-as-user-systemd",
-            "  systemctl --user daemon-reload",
-            "  systemctl --user enable --now onleiharr",
-            "  journalctl --user -u onleiharr -f",
-            "",
-            "Press Enter to exit.",
-        ]
 
     def _curses_page(self, screen, lines: list[str]) -> None:
         screen.clear()

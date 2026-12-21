@@ -26,7 +26,7 @@ Build / Run / Lint / Test Commands
 - Install deps: `pipx install onleiharr` or `pip install -r requirements.txt`.
 - Run watcher: `onleiharr watch` or `onleiharr -c path/to/onleiharr.toml watch`.
 - Manual download: `onleiharr download PRODUCT_ID` or `onleiharr download URL`.
-- Bare `onleiharr` remains temporarily compatible as a watcher invocation but is deprecated.
+- Bare `onleiharr` runs the wizard only in an interactive terminal with no config, then prints example commands and exits. Otherwise it prints help. `onleiharr --help` always shows help.
 - Source shim: `python main.py`.
 - Quick smoke: `python -m py_compile onleiharr/*.py onleiharr/_vendor/onleihe/*.py main.py`.
 - Test setup: `python -m pip install -e '.[test]' build twine`.
@@ -76,7 +76,7 @@ Runtime Behaviors to Preserve
 
 User systemd Installer
 - `--install-as-user-systemd` overwrites the existing user unit and writes an explicit `watch` command.
-- The installer does not run `systemctl --user daemon-reload`, enable, or restart automatically; keep the printed follow-up commands and deprecation warning accurate.
+- The installer does not run `systemctl --user daemon-reload`, enable, or restart automatically; keep the printed follow-up commands accurate.
 
 Vendored API Rules
 - The vendored client lives under `onleiharr/_vendor/onleihe`.

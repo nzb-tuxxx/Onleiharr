@@ -29,4 +29,4 @@ def test_docker_runtime_stage_only_copies_built_wheels():
 
     assert "COPY ." not in runtime_stage
     assert "COPY --from=builder /wheels" in runtime_stage
-    assert 'CMD ["-c", "/config/onleiharr.toml"]' in runtime_stage
+    assert 'CMD ["-c", "/config/onleiharr.toml", "watch"]' in runtime_stage
