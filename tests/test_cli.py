@@ -17,21 +17,20 @@ from onleiharr._vendor.onleihe import (
     ProductDetails,
     SearchResultPage,
 )
+from onleiharr.notifications import format_message, send_notification
 from onleiharr.cli import (
     WatchedMedia,
     build_apprise,
     fetch_all_watched_media,
     fetch_category_watch_media,
     fetch_product_watch_media,
-    format_message,
     lend_failure_allows_reserve,
     matches_filter,
     maybe_lend_or_reserve,
     normalize_product_watch_ids,
-    notify,
     process_my_media_downloads,
 )
-from onleiharr.config import NotificationConfig, WatchCategory
+from onleiharr.config import AppConfig, ExternalAuthConfig, NotificationConfig, WatchCategory
 
 
 class TtyStringIO(io.StringIO):
@@ -309,7 +308,7 @@ def test_notify_sends_cover_to_image_only_target_when_file_attachment_exists(tmp
     server = Server()
     apobj = Apprise(server)
 
-    notify(
+    send_notification(
         apobj,
         "message",
         attachments=[attachment],
@@ -350,7 +349,7 @@ def test_notify_preserves_file_attachment_for_general_attachment_target(tmp_path
     server = Server()
     apobj = Apprise(server)
 
-    notify(
+    send_notification(
         apobj,
         "message",
         attachments=[attachment],
@@ -377,7 +376,8 @@ def test_external_auth_notification_contains_renewal_commands(tmp_path):
     apobj = Apprise()
     config = SimpleNamespace(config_path=tmp_path / "onleiharr.toml")
 
-    cli.notify_external_auth_required(apobj, config)  # type: ignore[arg-type]
+    with cli.forward_logs(apobj, "CRITICAL"):
+        cli.notify_external_auth_required(apobj, config)
 
     assert apobj.calls[0]["title"] == "Onleiharr: Anmeldung erneuern"
     assert f"onleiharr --login -c {tmp_path / 'onleiharr.toml'}" in apobj.calls[0]["body"]
@@ -407,7 +407,7 @@ def test_notify_uses_cover_for_general_target_when_no_file_attachment():
     server = Server()
     apobj = Apprise(server)
 
-    notify(apobj, "message", image_urls=["https://static.example/cover.jpg"])  # type: ignore[arg-type]
+    send_notification(apobj, "message", image_urls=["https://static.example/cover.jpg"])  # type: ignore[arg-type]
 
     assert server.calls == [
         {
@@ -441,7 +441,7 @@ def test_notify_omits_cover_url_when_attachments_are_unsupported():
     server = Server()
     apobj = Apprise(server)
 
-    notify(apobj, "message", image_urls=["https://static.example/cover.jpg"])  # type: ignore[arg-type]
+    send_notification(apobj, "message", image_urls=["https://static.example/cover.jpg"])  # type: ignore[arg-type]
 
     assert server.calls == [{"title": "Onleihe: New media", "body": "message"}]
 
@@ -451,7 +451,7 @@ def test_notify_reports_failed_aggregate_delivery():
         def notify(self, **kwargs):
             return False
 
-    assert notify(Apprise(), "message") is False  # type: ignore[arg-type]
+    assert send_notification(Apprise(), "message") is False  # type: ignore[arg-type]
 
 
 def test_category_watch_filters_by_keywords():
@@ -557,8 +557,9 @@ def test_run_loop_checks_maintenance_after_poll_error_and_retries(monkeypatch):
             watch_product_ids=[],
             watch_categories=[],
         ),
-        notification=SimpleNamespace(test_notification=False),
+        notification=NotificationConfig([], None, False),
         gourou=SimpleNamespace(lendings_poll_interval_secs=0.0),
+        external_auth=ExternalAuthConfig(),
     )
 
     monkeypatch.setattr(cli, "build_apprise", lambda config: None)
@@ -605,8 +606,9 @@ def test_run_loop_retries_startup_error_during_maintenance(monkeypatch):
             watch_product_ids=[],
             watch_categories=[],
         ),
-        notification=SimpleNamespace(test_notification=False),
+        notification=NotificationConfig([], None, False),
         gourou=SimpleNamespace(lendings_poll_interval_secs=0.0),
+        external_auth=ExternalAuthConfig(),
     )
 
     monkeypatch.setattr(cli, "build_apprise", lambda config: None)
@@ -653,8 +655,9 @@ def test_run_loop_recovers_upa_authentication_once(monkeypatch):
             watch_product_ids=[],
             watch_categories=[],
         ),
-        notification=SimpleNamespace(test_notification=False),
+        notification=NotificationConfig([], None, False),
         gourou=SimpleNamespace(lendings_poll_interval_secs=0.0),
+        external_auth=ExternalAuthConfig(),
     )
 
     monkeypatch.setattr(cli, "build_apprise", lambda config: None)
@@ -676,7 +679,7 @@ def test_run_loop_recovers_upa_authentication_once(monkeypatch):
     assert client.closed is True
 
 
-def test_run_loop_exits_after_second_auth_failure_in_retried_cycle(monkeypatch):
+def test_run_loop_upa_exits_after_one_recovery_attempt(monkeypatch):
     class Client:
         closed = False
 
@@ -692,8 +695,9 @@ def test_run_loop_exits_after_second_auth_failure_in_retried_cycle(monkeypatch):
             watch_product_ids=[],
             watch_categories=[],
         ),
-        notification=SimpleNamespace(test_notification=False),
+        notification=NotificationConfig([], None, False),
         gourou=SimpleNamespace(lendings_poll_interval_secs=0.0),
+        external_auth=ExternalAuthConfig(max_login_attempts=99),
     )
 
     monkeypatch.setattr(cli, "build_apprise", lambda config: None)
@@ -734,8 +738,9 @@ def test_run_loop_resets_auth_recovery_after_successful_cycle(monkeypatch):
             watch_product_ids=[],
             watch_categories=[],
         ),
-        notification=SimpleNamespace(test_notification=False),
+        notification=NotificationConfig([], None, False),
         gourou=SimpleNamespace(lendings_poll_interval_secs=0.0),
+        external_auth=ExternalAuthConfig(),
     )
 
     monkeypatch.setattr(cli, "build_apprise", lambda config: None)
@@ -783,8 +788,9 @@ def test_run_loop_propagates_failed_upa_relogin(monkeypatch):
             watch_product_ids=[],
             watch_categories=[],
         ),
-        notification=SimpleNamespace(test_notification=False),
+        notification=NotificationConfig([], None, False),
         gourou=SimpleNamespace(lendings_poll_interval_secs=0.0),
+        external_auth=ExternalAuthConfig(),
     )
 
     monkeypatch.setattr(cli, "build_apprise", lambda config: None)
@@ -816,6 +822,7 @@ def test_run_loop_propagates_failed_upa_relogin(monkeypatch):
 def test_run_loop_keeps_open_id_manual_recovery(monkeypatch):
     class Client:
         closed = False
+        session_callback = None
 
         def close(self):
             self.closed = True
@@ -829,8 +836,9 @@ def test_run_loop_keeps_open_id_manual_recovery(monkeypatch):
             watch_product_ids=[],
             watch_categories=[],
         ),
-        notification=SimpleNamespace(test_notification=False),
+        notification=NotificationConfig([], None, False),
         gourou=SimpleNamespace(lendings_poll_interval_secs=0.0),
+        external_auth=ExternalAuthConfig(),
     )
 
     monkeypatch.setattr(cli, "build_apprise", lambda config: None)
@@ -934,8 +942,9 @@ def test_run_loop_keeps_healthy_watches_active_and_primes_recovered_watch(monkey
             watch_product_ids=[],
             watch_categories=[],
         ),
-        notification=SimpleNamespace(test_notification=False),
+        notification=NotificationConfig([], None, False),
         gourou=SimpleNamespace(lendings_poll_interval_secs=0.0),
+        external_auth=ExternalAuthConfig(),
     )
     monkeypatch.setattr(cli, "build_apprise", lambda config: None)
     monkeypatch.setattr(cli, "create_onleihe_client", lambda config: client)
@@ -1001,8 +1010,9 @@ def test_run_loop_retries_transient_media_handling_error(monkeypatch):
             watch_product_ids=[],
             watch_categories=[],
         ),
-        notification=SimpleNamespace(test_notification=False),
+        notification=NotificationConfig([], None, False),
         gourou=SimpleNamespace(lendings_poll_interval_secs=0.0),
+        external_auth=ExternalAuthConfig(),
     )
     monkeypatch.setattr(cli, "build_apprise", lambda config: None)
     monkeypatch.setattr(cli, "create_onleihe_client", lambda config: client)
@@ -1074,8 +1084,9 @@ def test_run_loop_retries_notification_without_repeating_lend(monkeypatch):
             watch_product_ids=[],
             watch_categories=[],
         ),
-        notification=SimpleNamespace(test_notification=False),
+        notification=NotificationConfig([], None, False),
         gourou=SimpleNamespace(lendings_poll_interval_secs=0.0),
+        external_auth=ExternalAuthConfig(),
     )
     monkeypatch.setattr(cli, "build_apprise", lambda config: object())
     monkeypatch.setattr(cli, "create_onleihe_client", lambda config: client)
@@ -1334,7 +1345,6 @@ def test_build_apprise_returns_none_without_targets():
             urls=[],
             apprise_config_path=None,
             test_notification=False,
-            email=None,
         )
     )
 
@@ -1522,7 +1532,7 @@ def test_install_user_systemd_uses_explicit_watch_command(tmp_path, monkeypatch)
     assert f"ExecStart=/usr/bin/onleiharr -c {tmp_path / 'onleiharr.toml'} watch" in unit
 
 
-@pytest.mark.parametrize("argv", [[], ["-c", "config.toml"], ["--once"]])
+@pytest.mark.parametrize("argv", [[], ["-c", "config.toml"], ["--once"], ["--test-notification"]])
 def test_missing_command_shows_help_before_config(argv, monkeypatch, capsys) -> None:
     monkeypatch.setattr(cli, "load_config", Mock(side_effect=AssertionError))
     monkeypatch.setattr(cli, "run_first_start_wizard", Mock(side_effect=AssertionError))
@@ -1826,3 +1836,331 @@ def test_download_reports_failed_return_and_keeps_failed_status(tmp_path, monkey
     monkeypatch.setattr(cli, "download_acsm_with_gourou", lambda **kwargs: (True, tmp_path / "book.epub"))
 
     assert cli.run_download_command(_download_config(tmp_path), product.product_id) == 1
+
+
+@pytest.fixture
+def oidc_config(tmp_path: Path) -> AppConfig:
+    path = tmp_path / "onleiharr.toml"
+    path.write_text("""
+[general]
+watch_product_ids = []
+[notification]
+urls = []
+[credentials]
+auth_type = "open_id"
+session_path = "session.json"
+host = "example.onleihe.de"
+onleihe_id = "oid"
+library_id = "lid"
+[external_auth]
+auto_login = true
+username = "reader"
+password = "dummy-secret"
+""")
+    return cli.load_config(path, env={})
+
+
+@pytest.fixture
+def watcher(monkeypatch: pytest.MonkeyPatch, oidc_config: AppConfig) -> Mock:
+    client = Mock(spec=cli.OnleiheClient)
+    client.maintenance_active.return_value = False
+    client.session = cli.SessionState()
+    client.onleihe_id = "oid"
+    client.library_id = "lid"
+    cli.save_session(
+        oidc_config.credentials.session_path, cli.SessionState(refresh_token="valid")
+    )
+    monkeypatch.setattr(cli, "create_onleihe_client", lambda config: client)
+    monkeypatch.setattr(cli, "build_gourou_client", lambda config: None)
+    monkeypatch.setattr(cli, "build_apprise", lambda config: None)
+    monkeypatch.setattr(cli, "external_login_automated", Mock())
+    monkeypatch.setattr(cli, "notify_external_auth_required", Mock())
+    monkeypatch.setattr(
+        cli, "fetch_all_watched_media", Mock(return_value=cli.WatchPollResult([]))
+    )
+    monkeypatch.setattr(cli, "time", SimpleNamespace(monotonic=lambda: 0, sleep=Mock()))
+    return client
+
+
+@pytest.mark.parametrize("session", ["valid", "missing", "corrupt", "expired"])
+def test_login_openid_session(
+    oidc_config: AppConfig, watcher: Mock, session: str
+) -> None:
+    path = oidc_config.credentials.session_path
+    if session == "missing":
+        path.unlink()
+    elif session == "corrupt":
+        path.write_text("[broken")
+    elif session == "expired":
+        watcher.refresh.side_effect = OnleiheAuthError("expired")
+    cli.login(watcher, oidc_config)
+    if session == "valid":
+        watcher.refresh.assert_called_once()
+        cli.external_login_automated.assert_not_called()
+    else:
+        cli.external_login_automated.assert_called_once_with(
+            watcher,
+            username="reader",
+            password="dummy-secret",
+            headless=True,
+            timeout_secs=120,
+        )
+
+
+@pytest.mark.parametrize("phase", ["startup", "poll", "media", "my-media", "seed"])
+@pytest.mark.parametrize("limit", [1, 5])
+def test_oidc_failed_logins_are_bounded(
+    oidc_config: AppConfig,
+    watcher: Mock,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    phase: str,
+    limit: int,
+) -> None:
+    oidc_config.external_auth.max_login_attempts = limit
+    expired = OnleiheAuthError("expired")
+    cli.external_login_automated.side_effect = OnleiheAuthError("dummy-secret")
+    if phase == "startup":
+        watcher.refresh.side_effect = expired
+    elif phase == "poll":
+        cli.fetch_all_watched_media.side_effect = expired
+    elif phase == "media":
+        cli.fetch_all_watched_media.side_effect = [
+            cli.WatchPollResult([], successful_sources={"test"}),
+            cli.WatchPollResult([watched_media(product_id="book", available=True)]),
+        ]
+        watcher.lend.side_effect = expired
+    else:
+        monkeypatch.setattr(cli, "build_gourou_client", lambda config: object())
+        oidc_config.gourou.lendings_poll_interval_secs = 1
+        cli.time.monotonic = Mock(side_effect=[0, 2])
+        monkeypatch.setattr(
+            cli,
+            "process_my_media_downloads",
+            Mock(side_effect=[expired] if phase == "seed" else [0, expired]),
+        )
+    with pytest.raises(OnleiheAuthError, match=f"after {limit} attempts"):
+        cli.run_loop(
+            oidc_config, SimpleNamespace(test_notification=False, once=phase != "media")
+        )
+    assert cli.external_login_automated.call_count == limit
+    cli.notify_external_auth_required.assert_called_once_with(None, oidc_config)
+    watcher.close.assert_called_once()
+    assert "dummy-secret" not in caplog.text
+
+
+@pytest.mark.parametrize("startup", [True, False])
+def test_oidc_maintenance_does_not_consume_attempt(
+    oidc_config: AppConfig, watcher: Mock, startup: bool
+) -> None:
+    oidc_config.external_auth.max_login_attempts = 1
+    if startup:
+        oidc_config.credentials.session_path.unlink()
+    else:
+        cli.fetch_all_watched_media.side_effect = [
+            OnleiheAuthError("expired"),
+            cli.WatchPollResult([]),
+        ]
+    cli.external_login_automated.side_effect = [OnleiheAuthError("maintenance"), None]
+    watcher.maintenance_active.side_effect = [True, False]
+    cli.run_loop(oidc_config, SimpleNamespace(test_notification=False, once=True))
+    assert cli.external_login_automated.call_count == 2
+    cli.notify_external_auth_required.assert_not_called()
+
+
+def test_oidc_recovery_shares_limit_until_complete_cycle(
+    oidc_config: AppConfig, watcher: Mock
+) -> None:
+    oidc_config.external_auth.max_login_attempts = 2
+    expired = OnleiheAuthError("expired")
+    cli.fetch_all_watched_media.side_effect = [
+        expired,
+        cli.WatchPollResult([], successful_sources={"test"}),
+        cli.WatchPollResult([watched_media(product_id="book", available=True)]),
+        expired,
+        expired,
+    ]
+    watcher.lend.side_effect = expired
+    with pytest.raises(OnleiheAuthError, match="after 2 attempts"):
+        cli.run_loop(oidc_config, SimpleNamespace(test_notification=False, once=False))
+    assert cli.external_login_automated.call_count == 3
+    watcher.lend.assert_called_once_with("book")
+
+
+def test_oidc_last_attempt_can_succeed(oidc_config: AppConfig, watcher: Mock) -> None:
+    oidc_config.external_auth.headless = False
+    oidc_config.external_auth.timeout_secs = 60
+    cli.external_login_automated.side_effect = [OnleiheAuthError("expired"), None]
+    count = cli.recover_authentication(
+        watcher, oidc_config, failed_operation="poll", login_attempts=3
+    )
+    assert count == 5
+    cli.external_login_automated.assert_called_with(
+        watcher,
+        username="reader",
+        password="dummy-secret",
+        headless=False,
+        timeout_secs=60,
+    )
+
+
+def test_automatic_login_disabled(oidc_config: AppConfig, watcher: Mock) -> None:
+    oidc_config.external_auth.auto_login = False
+    watcher.refresh.side_effect = OnleiheAuthError("expired")
+    with pytest.raises(OnleiheAuthError, match="expired"):
+        cli.run_loop(oidc_config, SimpleNamespace(test_notification=False, once=True))
+    cli.external_login_automated.assert_not_called()
+    cli.notify_external_auth_required.assert_called_once()
+
+
+@pytest.mark.parametrize("missing", ["username", "password"])
+def test_missing_credentials_only_block_automated_login(
+    oidc_config: AppConfig, watcher: Mock, missing: str
+) -> None:
+    setattr(oidc_config.external_auth, missing, None)
+    cli.login(watcher, oidc_config)
+    watcher.refresh.assert_called_once()
+    watcher.refresh.side_effect = OnleiheAuthError("expired")
+    with pytest.raises(cli.ConfigError, match="requires library credentials"):
+        cli.login(watcher, oidc_config)
+    cli.external_login_automated.assert_not_called()
+
+
+@pytest.mark.parametrize("browser", [False, True])
+def test_explicit_login_never_uses_automatic_flow(
+    oidc_config: AppConfig, monkeypatch: pytest.MonkeyPatch, browser: bool
+) -> None:
+    monkeypatch.delenv("ONLEIHARR_EXTERNAL_USERNAME", raising=False)
+    monkeypatch.delenv("ONLEIHARR_EXTERNAL_PASSWORD", raising=False)
+    path = oidc_config.config_path
+    original = path.read_text().split("auto_login = true")[0] + "auto_login = true\n"
+    path.write_text(original)
+    monkeypatch.setattr(cli, "recover_invalid_config_or_exit", Mock(side_effect=AssertionError))
+    monkeypatch.setattr(sys, "stdin", TtyStringIO())
+    monkeypatch.setattr(sys, "stdout", TtyStringIO())
+    monkeypatch.setattr(cli, "external_login_automated", Mock())
+    save = Mock(wraps=cli.save_session)
+    monkeypatch.setattr(cli, "save_session", save)
+    monkeypatch.setattr(
+        cli.OnleiheClient, "_post_auth", lambda *a, **kw: {"accessToken": "token"}
+    )
+
+    def exchange(client: cli.OnleiheClient) -> cli.SessionState:
+        return client.login_open_id("dummy", redirect_url="https://example.onleihe.de")
+
+    manual = Mock(side_effect=exchange)
+    managed = Mock(side_effect=exchange)
+    monkeypatch.setattr(cli, "external_login_manual", manual)
+    monkeypatch.setattr(cli, "external_login_browser", managed)
+    args = ["--login", "-c", str(oidc_config.config_path)]
+    if browser:
+        args.append("--login-browser")
+    assert cli.main(args) == 0
+    assert path.read_text() == original
+    save.assert_called_once()
+    assert (
+        cli.load_session(oidc_config.credentials.session_path).access_token == "token"
+    )
+    assert (manual.call_count, managed.call_count) == ((0, 1) if browser else (1, 0))
+    cli.external_login_automated.assert_not_called()
+
+
+def test_upa_startup_does_not_import_playwright(
+    oidc_config: AppConfig, watcher: Mock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import builtins
+
+    original_import = builtins.__import__
+
+    def check_import(name, *args, **kwargs):
+        if name.split(".")[0] == "playwright":
+            pytest.fail("UPA tried to import Playwright")
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", check_import)
+    config = oidc_config
+    config.credentials.auth_type = "upa"
+    config.credentials.username = "upauser"
+    config.credentials.password = "upapass"
+    cli.run_loop(config, SimpleNamespace(test_notification=False, once=True))
+    watcher.login.assert_called_once_with(
+        "upauser",
+        "upapass",
+        onleihe_id="oid",
+        library_id="lid",
+        onleihe_name=None,
+        library_name=None,
+    )
+    cli.external_login_automated.assert_not_called()
+
+
+@pytest.mark.parametrize("available", [True, False])
+def test_oidc_recovery_never_repeats_completed_account_actions(
+    watcher: Mock,
+    oidc_config: AppConfig,
+    monkeypatch: pytest.MonkeyPatch,
+    available: bool,
+) -> None:
+    item = watched_media(product_id="book", available=available)
+    cli.fetch_all_watched_media.side_effect = [
+        cli.WatchPollResult([], successful_sources={"test"}),
+        cli.WatchPollResult([item]),
+        cli.WatchPollResult([item]),
+    ]
+    watcher.lend.return_value = {}
+    notify = Mock(side_effect=[OnleiheAuthError("expired"), True])
+    monkeypatch.setattr(cli, "notify", notify)
+
+    class Done(Exception):
+        pass
+
+    cli.time.sleep.side_effect = [None, Done]
+    with pytest.raises(Done):
+        cli.run_loop(oidc_config, SimpleNamespace(test_notification=False, once=False))
+    assert (watcher.lend.call_count, watcher.reserve.call_count) == (
+        (1, 0) if available else (0, 1)
+    )
+    cli.external_login_automated.assert_called_once()
+    assert notify.call_count == 2
+
+
+@pytest.mark.parametrize("runtime", [False, True])
+def test_automated_session_saved_once_and_reused(
+    oidc_config: AppConfig, monkeypatch: pytest.MonkeyPatch, runtime: bool
+) -> None:
+    save = Mock(wraps=cli.save_session)
+    monkeypatch.setattr(cli, "save_session", save)
+    post = Mock(
+        side_effect=[
+            {"accessToken": "new", "refreshToken": "refresh"},
+            {"accessToken": "renewed"},
+        ]
+    )
+    monkeypatch.setattr(cli.OnleiheClient, "_post_auth", post)
+
+    def exchange(client: cli.OnleiheClient, **kwargs: object) -> cli.SessionState:
+        return client.login_open_id("dummy", redirect_url="https://example.onleihe.de")
+
+    automated = Mock(side_effect=exchange)
+    monkeypatch.setattr(cli, "external_login_automated", automated)
+    with cli.create_onleihe_client(oidc_config) as client:
+        if runtime:
+            assert (
+                cli.recover_authentication(
+                    client, oidc_config, failed_operation="poll", login_attempts=0
+                )
+                == 1
+            )
+        else:
+            cli.login(client, oidc_config)
+        save.assert_called_once_with(
+            oidc_config.credentials.session_path, client.session
+        )
+    with cli.create_onleihe_client(oidc_config) as client:
+        cli.login(client, oidc_config)
+        assert client.session.access_token == "renewed"
+    automated.assert_called_once()
+    assert save.call_count == 2
+    assert (
+        cli.load_session(oidc_config.credentials.session_path).access_token == "renewed"
+    )

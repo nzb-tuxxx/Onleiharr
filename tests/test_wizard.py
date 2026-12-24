@@ -41,6 +41,10 @@ def test_build_config_text_loads_without_notifications_or_watches(tmp_path):
     config = load_config(path, env={})
 
     assert config.notification.urls == []
+    assert config.notification.events == {"new_media", "my_media_download"}
+    assert config.notification.log_level == "CRITICAL"
+    assert "lendings_notify" not in path.read_text()
+    assert "email =" not in path.read_text()
     assert config.general.watch_product_ids == []
     assert config.general.watch_categories == []
     assert config.credentials.library_name == "Stadtbibliothek Achim"

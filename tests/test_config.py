@@ -16,6 +16,12 @@ from onleiharr.config import (
 )
 
 
+@pytest.fixture(autouse=True)
+def isolate_external_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("ONLEIHARR_EXTERNAL_USERNAME", raising=False)
+    monkeypatch.delenv("ONLEIHARR_EXTERNAL_PASSWORD", raising=False)
+
+
 def write_config(tmp_path: Path, body: str) -> Path:
     path = tmp_path / "onleiharr.toml"
     path.write_text(body, encoding="utf-8")
@@ -123,6 +129,65 @@ download_permissions = "0600"
     config = load_config(write_config(tmp_path, body))
 
     assert config.gourou.download_permissions == 0o640
+
+
+@pytest.mark.parametrize(
+    ("settings", "env", "expected"),
+    [
+        ("", {}, {"new_media", "my_media_download"}),
+        ("events = []", {}, set()),
+        ('events = ["my_media_download"]', {}, {"my_media_download"}),
+        ("", {"ONLEIHARR_NOTIFICATION_EVENTS": ""}, set()),
+        (
+            "events = []",
+            {"ONLEIHARR_NOTIFICATION_EVENTS": "new_media,my_media_download"},
+            {"new_media", "my_media_download"},
+        ),
+        ("[gourou]\nlendings_notify = false", {}, {"new_media"}),
+        ("", {"ONLEIHARR_GOUROU_LENDINGS_NOTIFY": "false"}, {"new_media"}),
+        (
+            'events = ["my_media_download"]\n[gourou]\nlendings_notify = false',
+            {"ONLEIHARR_GOUROU_LENDINGS_NOTIFY": "false"},
+            {"my_media_download"},
+        ),
+    ],
+)
+def test_notification_events(
+    tmp_path: Path, settings: str, env: dict, expected: set
+) -> None:
+    body = base_config().replace('urls = ["json://localhost"]', settings)
+    config = load_config(write_config(tmp_path, body), env=env)
+    assert config.notification.events == expected
+    assert config.notification.log_level == "CRITICAL"
+
+
+@pytest.mark.parametrize(
+    "setting", ['events = ["typo"]', 'events = "new_media"', 'log_level = "ALL"']
+)
+def test_invalid_notification_settings(tmp_path: Path, setting: str) -> None:
+    body = base_config().replace("[notification]", "[notification]\n" + setting)
+    with pytest.raises(ConfigError, match="notification"):
+        load_config(write_config(tmp_path, body), env={})
+
+
+def test_notification_migration(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    body = base_config().replace(
+        "[notification]", '[notification]\nlog_level = "OFF"\nemail = ""'
+    )
+    path = write_config(tmp_path, body)
+    assert load_config(path, env={}).notification.log_level == "OFF"
+    assert "notification.email" not in caplog.text
+    env = {
+        "ONLEIHARR_EMAIL": "private@example.org",
+        "ONLEIHARR_GOUROU_LENDINGS_NOTIFY": "false",
+        "ONLEIHARR_NOTIFICATION_LOG_LEVEL": "warning",
+    }
+    assert load_config(path, env=env).notification.log_level == "WARNING"
+    assert "notification.email" in caplog.text
+    assert "private@example.org" not in caplog.text
+    assert "gourou.lendings_notify" in caplog.text
 
 
 def test_load_config_allows_no_notification_targets_and_no_watches(tmp_path: Path):
@@ -253,3 +318,183 @@ def test_watch_product_ids_inside_category_is_rejected(tmp_path: Path):
 
     with pytest.raises(ConfigError, match=r"move it to \[general\]"):
         load_config(write_config(tmp_path, body))
+
+
+# ---- external_auth configuration tests ----
+
+
+def _open_id_config():
+    return """
+[general]
+watch_product_ids = []
+
+[notification]
+urls = []
+
+[credentials]
+host = "muenchen.onleihe.de"
+onleihe_id = "onleihe-id"
+library_id = "library-id"
+auth_type = "open_id"
+session_path = "private/session.json"
+"""
+
+
+def test_external_auth_defaults_when_section_absent(tmp_path: Path):
+    config = load_config(write_config(tmp_path, _open_id_config()))
+    assert config.external_auth.auto_login is False
+    assert config.external_auth.headless is True
+    assert config.external_auth.timeout_secs == 120.0
+    assert config.external_auth.username is None
+    assert config.external_auth.password is None
+
+
+def test_external_auth_enabled_with_direct_env_vars(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("ONLEIHARR_EXTERNAL_USERNAME", "ext-user")
+    monkeypatch.setenv("ONLEIHARR_EXTERNAL_PASSWORD", "ext-pass")
+
+    body = _open_id_config() + """
+[external_auth]
+auto_login = true
+"""
+    config = load_config(write_config(tmp_path, body))
+
+    assert config.external_auth.auto_login is True
+    assert config.external_auth.headless is True
+    assert config.external_auth.timeout_secs == 120.0
+    assert config.external_auth.username == "ext-user"
+    assert config.external_auth.password == "ext-pass"
+
+
+def test_external_auth_enabled_with_direct_strings(tmp_path: Path):
+    body = _open_id_config() + """
+[external_auth]
+auto_login = true
+username = "file-user"
+password = "file-pass"
+"""
+    config = load_config(write_config(tmp_path, body))
+
+    assert config.external_auth.auto_login is True
+    assert config.external_auth.username == "file-user"
+    assert config.external_auth.password == "file-pass"
+
+
+def test_external_auth_env_overrides_toml(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("ONLEIHARR_EXTERNAL_USERNAME", "env-user")
+    monkeypatch.setenv("ONLEIHARR_EXTERNAL_PASSWORD", "env-pass")
+
+    body = _open_id_config() + """
+[external_auth]
+auto_login = true
+username = "toml-user"
+password = "toml-pass"
+"""
+    config = load_config(write_config(tmp_path, body))
+
+    assert config.external_auth.username == "env-user"
+    assert config.external_auth.password == "env-pass"
+
+
+def test_external_auth_partial_env_uses_toml_for_missing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("ONLEIHARR_EXTERNAL_USERNAME", "env-user")
+
+    body = _open_id_config() + """
+[external_auth]
+auto_login = true
+username = "toml-user"
+password = "toml-pass"
+"""
+    config = load_config(write_config(tmp_path, body))
+
+    assert config.external_auth.username == "env-user"
+    assert config.external_auth.password == "toml-pass"
+
+
+@pytest.mark.parametrize("entry", ["", 'username = "reader"', 'password = "dummy"'])
+def test_external_credentials_optional_when_loading_config(tmp_path: Path, entry: str) -> None:
+    body = _open_id_config() + f"\n[external_auth]\nauto_login = true\n{entry}\n"
+    assert load_config(write_config(tmp_path, body)).external_auth.auto_login
+
+
+def test_external_auth_empty_strings_ignored(tmp_path: Path):
+    body = _open_id_config() + """
+[external_auth]
+auto_login = false
+username = ""
+password = "  "
+"""
+    config = load_config(write_config(tmp_path, body))
+
+    assert config.external_auth.username is None
+    assert config.external_auth.password is None
+
+
+def test_external_auth_timeout_zero_raises(tmp_path: Path):
+    body = _open_id_config() + """
+[external_auth]
+auto_login = false
+timeout_secs = 0
+"""
+    with pytest.raises(ConfigError, match="timeout"):
+        load_config(write_config(tmp_path, body))
+
+
+def test_external_auth_timeout_negative_raises(tmp_path: Path):
+    body = _open_id_config() + """
+[external_auth]
+auto_login = false
+timeout_secs = -5.0
+"""
+    with pytest.raises(ConfigError, match="timeout"):
+        load_config(write_config(tmp_path, body))
+
+
+def test_external_auth_unknown_key_raises(tmp_path: Path):
+    body = _open_id_config() + """
+[external_auth]
+auto_login = false
+some_unknown_key = "value"
+"""
+    with pytest.raises(ConfigError, match="Unknown.*external_auth"):
+        load_config(write_config(tmp_path, body))
+
+
+def test_external_auth_disabled_openid_stays_valid(tmp_path: Path):
+    body = _open_id_config() + """
+[external_auth]
+auto_login = false
+"""
+    config = load_config(write_config(tmp_path, body))
+    assert config.external_auth.auto_login is False
+    assert config.external_auth.username is None
+    assert config.credentials.auth_type == "open_id"
+
+
+@pytest.mark.parametrize(
+    "setting",
+    [
+        'auto_login = "false"',
+        "headless = 0",
+        'timeout_secs = "120"',
+        "timeout_secs = nan",
+        "timeout_secs = inf",
+        "timeout_secs = true",
+        "max_login_attempts = false",
+        "max_login_attempts = 0",
+        "max_login_attempts = 1.5",
+        "username = 123",
+        "password = []",
+    ],
+)
+def test_external_auth_rejects_invalid_values(tmp_path: Path, setting: str) -> None:
+    path = write_config(tmp_path, _open_id_config() + f"\n[external_auth]\n{setting}\n")
+    with pytest.raises(ConfigError, match="external_auth"):
+        load_config(path, env={})
+
+
+def test_external_password_preserves_significant_spaces(tmp_path: Path) -> None:
+    path = write_config(
+        tmp_path, _open_id_config() + '\n[external_auth]\npassword = " test "\n'
+    )
+    assert load_config(path, env={}).external_auth.password == " test "

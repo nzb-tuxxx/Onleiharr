@@ -61,17 +61,65 @@ Manual config setup:
 - Disable the wizard for scripts/services: `onleiharr --no-wizard watch`
 - Renew an external-library login: `onleiharr --login`
 
+### Adding your library
+The first-start wizard (or `onleiharr --init-config`) guides you through adding your library:
+
+1. Select your library from the Onleihe v3 API catalog.
+2. Choose your authentication type:
+   - **UPA** (username/password) — most municipal libraries.
+   - **OpenID** — external libraries that redirect to their own identity provider (e.g., Münchner Stadtbibliothek).
+3. Enter your credentials or follow the OpenID flow (see below).
+4. Add product/category watches and configure notifications.
+
 ### External library login (OpenID)
 Libraries such as Münchner Stadtbibliothek redirect authentication to their own identity provider. The wizard detects this through the Onleihe v3 API and prints an authorization URL. Open that URL on a local workstation, disable JavaScript for the login tab so the Onleihe web app cannot consume the one-time code, then paste the complete redirected URL into the SSH terminal. Onleiharr stores only the resulting Onleihe session in a private `session.json`; the library credentials are not written to the config.
 
-No browser is required on the Onleiharr server. As an optional convenience on desktop installations, `onleiharr --login --login-browser` can manage a local Chromium/Chrome window:
+For manual login, the server needs no browser. To open a local browser with
+`onleiharr --login --login-browser`, install Playwright in the same environment
+as Onleiharr. Both browser modes prefer system Chromium or Chrome. If neither
+is installed, use Playwright's Chromium.
 
 ```sh
 pipx inject onleiharr playwright
-# Arch Linux: sudo pacman -S chromium
+# Install the managed browser as the user running Onleiharr, if needed.
+"$(pipx environment --value PIPX_LOCAL_VENVS)/onleiharr/bin/python" -m playwright install chromium
 ```
 
-The watcher refreshes the cached Onleihe session automatically and atomically persists every renewed token. If the session can no longer be refreshed, Onleiharr sends an Apprise notification containing the exact `onleiharr --login -c ...` and systemd restart commands, then exits with an authentication error.
+#### Optional automatic login for Münchner Stadtbibliothek
+
+Automatic login is disabled by default. It currently supports only the Munich
+provider at `https://ssl.muenchen.de`. Start with a working OpenID configuration
+and the browser setup above. Add the following section to your TOML file.
+
+```toml
+[external_auth]
+auto_login = true
+headless = true
+timeout_secs = 120.0
+max_login_attempts = 5
+```
+
+Supply your library credentials to the process as `ONLEIHARR_EXTERNAL_USERNAME`
+and `ONLEIHARR_EXTERNAL_PASSWORD`. Each overrides the corresponding optional
+`username` or `password` entry in `[external_auth]`. The wizard never saves
+these credentials. Restrict access to any file containing credentials.
+Set `headless = false` for a visible browser on a desktop.
+
+Onleiharr first tries to refresh the saved session. A missing or expired
+session can trigger a browser login. Each successful login or refresh updates
+the private session file. Explicit `--login` and
+`--login --login-browser` remain interactive and work without the service's
+credential environment. Only automatic login requires both credentials.
+
+The browser shares one `timeout_secs` budget per attempt across navigation,
+the login form, consent and the callback. The watcher allows up to five
+automated login attempts at startup and up to
+five across all phases of an interrupted poll cycle. Set `max_login_attempts`
+to a positive integer to change this limit. Confirmed maintenance does not
+consume attempts. A complete poll resets the counter. If recovery is disabled
+or exhausted, the watcher exits with an authentication error and sends renewal
+instructions when Apprise targets are configured and log forwarding is enabled. A manual download can attempt
+one automatic login.
 
 For UPA libraries, the watcher instead attempts one fresh login and immediately retries the interrupted poll cycle. If that login or the retried cycle fails authentication again, Onleiharr exits with an authentication error so a user systemd unit can apply its `Restart=on-failure` policy. A successful full poll cycle resets this one-attempt recovery allowance.
 
@@ -109,8 +157,9 @@ keywords = ["python", "meinHobby"]
 urls = [
   "tgram://{bot_token}/{chat_id}/?format=html",
 ]
+events = ["new_media", "my_media_download"]
+log_level = "CRITICAL"
 test_notification = false
-email = ""
 
 [credentials]
 host = "niedersachsen.onleihe.de"
@@ -130,10 +179,17 @@ download_permissions = "0644"
 # remove_drm = false
 # remove_drm_ack = "I_UNDERSTAND"
 # lendings_poll_interval_secs = 21600.0
-# lendings_notify = true
+
+[external_auth]
+# auto_login = true
+# username = "your-library-username"
+# password = "your-library-password"
+# headless = true
+# timeout_secs = 120.0
+# max_login_attempts = 5
 ```
 
-For an external-login library, the wizard writes `auth_type = "open_id"` and `session_path = "session.json"` instead of `username` and `password`.
+For an external-login library, the wizard writes `auth_type = "open_id"` and `session_path = "session.json"` instead of `username` and `password`. For Munich, see the optional automatic login setup above.
 
 Behavior:
 - `watch_product_ids` are direct product or series watches and do not use keyword filtering.
@@ -146,18 +202,19 @@ Behavior:
 
 Environment overrides:
 - `ONLEIHARR_CONFIG`
+- `ONLEIHARR_EXTERNAL_USERNAME`, `ONLEIHARR_EXTERNAL_PASSWORD` (optional Munich login)
 - `ONLEIHARR_USERNAME`, `ONLEIHARR_PASSWORD`, `ONLEIHARR_HOST`
 - `ONLEIHARR_ONLEIHE_NAME`, `ONLEIHARR_ONLEIHE_ID`
 - `ONLEIHARR_LIBRARY_NAME`, `ONLEIHARR_LIBRARY_ID`
 - `ONLEIHARR_AUTH_TYPE`, `ONLEIHARR_SESSION_PATH`
 - `ONLEIHARR_WATCH_PRODUCT_IDS`
-- `ONLEIHARR_EMAIL`, `ONLEIHARR_APPRISE_URLS`, `ONLEIHARR_APPRISE_CONFIG`
+- `ONLEIHARR_APPRISE_URLS`, `ONLEIHARR_APPRISE_CONFIG`
 - `ONLEIHARR_POLL_INTERVAL`, `ONLEIHARR_TEST_NOTIFICATION`
 - `ONLEIHARR_GOUROU_BIN_DIR`, `ONLEIHARR_GOUROU_ADEPT_DIR`, `ONLEIHARR_GOUROU_DOWNLOAD_DIR`
 - `ONLEIHARR_GOUROU_DOWNLOAD_PERMISSIONS`, `ONLEIHARR_GOUROU_TIMEOUT`
 - `ONLEIHARR_GOUROU_REMOVE_DRM`, `ONLEIHARR_GOUROU_ACK_DRM`
 - `ONLEIHARR_GOUROU_LENDINGS_POLL_INTERVAL`
-- `ONLEIHARR_GOUROU_LENDINGS_NOTIFY`
+- `ONLEIHARR_NOTIFICATION_EVENTS`, `ONLEIHARR_NOTIFICATION_LOG_LEVEL`
 
 ## libgourou
 libgourou is optional. Onleiharr can notify and auto-lend/reserve without it, but downloads require `acsmdownloader`.
@@ -179,7 +236,29 @@ To enable DRM removal, set both:
 This is not legal advice. You are responsible for verifying whether DRM removal for personal use is lawful in your jurisdiction. See `DISCLAIMER.md`.
 
 ## Notifications
-Apprise URLs are configured in `[notification].urls`; legacy `apprise_config_path` is still accepted. Notification bodies use HTML formatting. Attachments are only sent when the Apprise target reports attachment support.
+Configure Apprise destinations once in `[notification].urls` or `apprise_config_path`. Use an Apprise mail URL for email. For alerts only when the watcher stops unexpectedly or needs intervention, keep your destinations and set these two keys under `[notification]`.
+
+```toml
+events = []
+log_level = "CRITICAL"
+```
+
+| Use case | `events` | `log_level` |
+| --- | --- | --- |
+| Both media notifications and critical alerts (default) | `["new_media", "my_media_download"]` | `"CRITICAL"` |
+| Include recoverable failures without media messages | `[]` | `"ERROR"` |
+| Only successful downloads from My Media | `["my_media_download"]` | `"OFF"` |
+| Newly watched items and critical alerts | `["new_media"]` | `"CRITICAL"` |
+
+`new_media` includes the result of automatic lending or reservation. `my_media_download` applies to subsequent downloads from the My Media poller. Both use HTML and attach files or covers when supported. Disabling an event leaves polling, lending, reservations and downloads active.
+
+The watcher forwards logs at or above the configured threshold. From most to least severe, use `CRITICAL` for fatal errors including failed authentication after recovery, `ERROR` for failed operations, `WARNING` for maintenance and recovery attempts, `INFO` for progress, or `DEBUG` for individual polls. `OFF` disables log forwarding. Verbose levels can report activity even with `events = []`. The console uses its own `--log-level`.
+
+Forwarding starts after configuration and Apprise initialization for `watch` and `watch --once`. Manual commands stay local. Diagnostics omit tracebacks and mask nonnumeric arguments. Identical forwarded diagnostics are suppressed for 15 minutes within a run. Critical alerts bypass suppression. A service restart starts a new run.
+
+Use `onleiharr watch --test-notification --once` or set `test_notification = true` to send one test before login, regardless of filters or available media. The watcher then continues normally.
+
+`ONLEIHARR_NOTIFICATION_EVENTS` accepts a comma-separated list. An empty value disables both events. New environment settings override TOML. Legacy `gourou.lendings_notify` and `ONLEIHARR_GOUROU_LENDINGS_NOTIFY` select My Media notifications only when neither new event setting is present. Remove the unused `notification.email` and `ONLEIHARR_EMAIL` settings. They never configured a mail destination.
 
 ## Systemd
 - Install user unit: `onleiharr --install-as-user-systemd`
@@ -204,8 +283,23 @@ build context and image layers.
 ## Development
 - Smoke: `python -m py_compile onleiharr/*.py onleiharr/_vendor/onleihe/*.py main.py`
 - Install test and build tools in a virtual environment with `python -m pip install -e '.[test]' build twine`.
-- Run the CI tests with `python -m pytest -m 'not private_live and not invasive_live'`.
+- Run the CI tests with `python -m pytest -m 'not browser and not private_live and not invasive_live'`.
 - Build in a clean checkout with `python -m build` and check both distributions with `python -m twine check --strict dist/*`.
+
+### Local browser tests
+
+The separate browser job uses Python 3.14 and dummy credentials with a local
+HTTP server. In a virtual environment, run the following commands.
+
+```sh
+python -m pip install -e '.[test,external-auth]'
+python -m playwright install chromium
+python -m pytest --run-browser --durations=10 -rP -m 'browser and not private_live and not invasive_live'
+```
+
+Browser tests use the Chromium version installed by Playwright. Add
+`--system-browser` to the pytest command to test your installed Chromium or
+Chrome instead. Onleiharr itself still prefers the system browser.
 
 ### Test a CI build
 

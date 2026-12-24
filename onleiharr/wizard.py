@@ -56,12 +56,10 @@ class WizardConfig:
     watch_categories: list[dict[str, list[str] | str]] = field(default_factory=list)
     apprise_urls: list[str] = field(default_factory=list)
     test_notification: bool = False
-    email: str = ""
     poll_interval_secs: float = 300.0
     keyword_match_mode: str = KEYWORD_MATCH_WORD_START
     download_dir: str = "~/Downloads/Onleiharr"
     lendings_poll_interval_secs: float = 21600.0
-    lendings_notify: bool = True
     remove_drm: bool = False
     remove_drm_ack: str | None = None
 
@@ -153,8 +151,9 @@ def build_config_text(config: WizardConfig) -> str:
     lines.extend(
         [
             "]",
+            'events = ["new_media", "my_media_download"]',
+            'log_level = "CRITICAL"',
             f"test_notification = {_toml_bool(config.test_notification)}",
-            f"email = {_toml_string(config.email)}",
             "",
             "[credentials]",
             f"host = {_toml_string(config.host)}",
@@ -181,7 +180,6 @@ def build_config_text(config: WizardConfig) -> str:
             "timeout_secs = 30.0",
             f"remove_drm = {_toml_bool(config.remove_drm)}",
             f"lendings_poll_interval_secs = {float(config.lendings_poll_interval_secs):.1f}",
-            f"lendings_notify = {_toml_bool(config.lendings_notify)}",
         ]
     )
     if config.remove_drm_ack:

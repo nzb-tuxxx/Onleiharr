@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import argparse
-import html
 import logging
 import os
 import re
@@ -30,6 +29,7 @@ from onleiharr._vendor.onleihe import (
 )
 from onleiharr.auth import (
     default_session_path,
+    external_login_automated,
     external_login_browser,
     external_login_manual,
     load_session,
@@ -41,11 +41,20 @@ from onleiharr.config import (
     DEFAULT_KEYWORD_MATCH_MODE,
     KEYWORD_MATCH_CONTAINS,
     KEYWORD_MATCH_WORD_START,
+    LOG_LEVELS,
     WatchCategory,
     default_config_path,
     load_config,
 )
 from onleiharr.gourou import GourouClient, GourouError
+from onleiharr.notifications import (
+    build_apprise,
+    display_title,
+    external_auth_message,
+    forward_logs,
+    notify,
+    send_notification,
+)
 from onleiharr.wizard import run_first_start_wizard
 
 logger = logging.getLogger(__name__)
@@ -149,7 +158,7 @@ def _add_common_options(parser: argparse.ArgumentParser, *, suppress_defaults: b
     parser.add_argument(
         "--log-level",
         dest="log_level",
-        choices=["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"],
+        choices=LOG_LEVELS,
         default=argparse.SUPPRESS if suppress_defaults else "INFO",
         help="Logging verbosity",
     )
@@ -234,7 +243,9 @@ def setup_logging(level: str) -> None:
         if os.getenv("JOURNAL_STREAM") or os.getenv("INVOCATION_ID")
         else "%(asctime)s [%(levelname)s] %(name)s: %(message)s"
     )
-    logging.basicConfig(level=getattr(logging, level), format=format_string)
+    console = logging.StreamHandler()
+    console.setLevel(level)
+    logging.basicConfig(level=level, format=format_string, handlers=[console])
 
 
 def resolve_config_path(args: argparse.Namespace) -> Path:
@@ -332,10 +343,10 @@ def matches_filter(
         raise ValueError(f"Unsupported keyword match mode: {mode}")
 
     keywords = [entry.casefold() for entry in entries]
-    for field in fields:
-        if not field:
+    for value in fields:
+        if not value:
             continue
-        haystack = str(field).casefold()
+        haystack = str(value).casefold()
         for keyword in keywords:
             start = haystack.find(keyword)
             while start >= 0:
@@ -347,103 +358,6 @@ def matches_filter(
 
 def _is_keyword_word_character(character: str) -> bool:
     return character.isalnum() or unicodedata.category(character).startswith("M")
-
-
-def build_apprise(config: AppConfig) -> apprise.Apprise | None:
-    apobj = apprise.Apprise()
-
-    for url in config.notification.urls:
-        apobj.add(url)
-
-    if config.notification.apprise_config_path:
-        apprise_config = apprise.AppriseConfig()
-        apprise_config.add(str(config.notification.apprise_config_path))
-        apobj.add(apprise_config)
-
-    if not apobj:
-        logger.warning("No Apprise notification targets configured; notifications disabled.")
-        return None
-
-    return apobj
-
-
-def target_supports_only_image_attachments(target: object) -> bool:
-    supported = getattr(target, "attach_supported_mime_type", None)
-    return isinstance(supported, str) and "image/" in supported and "|" not in supported
-
-
-def attachment_for_target(
-    target: object,
-    file_attachments: list[str],
-    image_attachments: list[str],
-) -> list[str]:
-    if not getattr(target, "attachment_support", False):
-        return []
-    if target_supports_only_image_attachments(target):
-        return image_attachments[:1]
-    return file_attachments or image_attachments[:1]
-
-
-def notify(
-    apobj: apprise.Apprise | None,
-    message: str,
-    attachments: Iterable[Path | str] | None = None,
-    image_urls: Iterable[str] | None = None,
-    *,
-    title: str = "Onleihe: New media",
-) -> bool:
-    if apobj is None:
-        logger.warning("Notification skipped because no Apprise targets are configured: %s", message)
-        return True
-    file_attachments: list[str] = []
-    image_attachments = [str(url) for url in image_urls or [] if url]
-    if attachments:
-        for attachment in attachments:
-            if isinstance(attachment, Path):
-                if attachment.exists():
-                    file_attachments.append(str(attachment))
-                else:
-                    logger.warning("Attachment not found; skipping: %s", attachment)
-            else:
-                file_attachments.append(str(attachment))
-
-    if not file_attachments and not image_attachments:
-        return apobj.notify(title=title, body=message) is not False
-
-    notified = False
-    delivery_succeeded = True
-    unsupported_targets = 0
-    for target in apobj.find():
-        target_attachments = attachment_for_target(target, file_attachments, image_attachments)
-        if target_attachments:
-            result = target.notify(title=title, body=message, attach=target_attachments)
-            notified = True
-            delivery_succeeded = delivery_succeeded and result is not False
-            continue
-        unsupported_targets += 1
-        result = target.notify(title=title, body=message)
-        notified = True
-        delivery_succeeded = delivery_succeeded and result is not False
-    if unsupported_targets:
-        logger.warning("Some Apprise targets do not support usable attachments; sent text-only notification to them.")
-    if not notified:
-        logger.warning("No Apprise targets available for notification: %s", message)
-    return notified and delivery_succeeded
-
-
-def notify_external_auth_required(
-    apobj: apprise.Apprise | None, config: AppConfig
-) -> None:
-    login_command = f"onleiharr --login -c {shlex.quote(str(config.config_path))}"
-    restart_command = "systemctl --user restart onleiharr"
-    message = (
-        "<b>Die externe Onleihe-Anmeldung ist abgelaufen.</b><br>"
-        "Session per SSH erneuern:<br>"
-        f"<code>{html.escape(login_command)}</code><br>"
-        "Danach den Dienst neu starten:<br>"
-        f"<code>{html.escape(restart_command)}</code>"
-    )
-    notify(apobj, message, title="Onleiharr: Anmeldung erneuern")
 
 
 def create_onleihe_client(config: AppConfig) -> OnleiheClient:
@@ -464,13 +378,42 @@ def create_onleihe_client(config: AppConfig) -> OnleiheClient:
     )
 
 
+def _automatic_login(client: OnleiheClient, config: AppConfig) -> None:
+    settings = config.external_auth
+    if not settings.username or not settings.password:
+        raise ConfigError("Automatic login requires library credentials.")
+    external_login_automated(
+        client,
+        username=settings.username,
+        password=settings.password,
+        headless=settings.headless,
+        timeout_secs=settings.timeout_secs,
+    )
+
+
+def _login_limit_error(limit: int) -> OnleiheAuthError:
+    return OnleiheAuthError(
+        f"OIDC automated login failed after {limit} attempts. "
+        "Check your credentials and the availability of the library login service."
+    )
+
+
+def _refresh_session(client: OnleiheClient, config: AppConfig) -> None:
+    path = config.credentials.session_path or default_session_path(config.config_path)
+    client.session = load_session(path)
+    client.onleihe_id = client.session.onleihe_id or client.onleihe_id
+    client.library_id = client.session.library_id or client.library_id
+    client.refresh()
+
+
 def login(client: OnleiheClient, config: AppConfig) -> None:
     if config.credentials.auth_type == "open_id":
-        session_path = config.credentials.session_path or default_session_path(config.config_path)
-        client.session = load_session(session_path)
-        client.onleihe_id = client.session.onleihe_id or client.onleihe_id
-        client.library_id = client.session.library_id or client.library_id
-        client.refresh()
+        try:
+            _refresh_session(client, config)
+        except OnleiheAuthError:
+            if not config.external_auth.auto_login:
+                raise
+            _automatic_login(client, config)
         return
     client.login(
         config.credentials.username,
@@ -482,28 +425,56 @@ def login(client: OnleiheClient, config: AppConfig) -> None:
     )
 
 
-def recover_upa_authentication(
+def recover_authentication(
     client: OnleiheClient,
     config: AppConfig,
     *,
     failed_operation: str,
-    recovery_already_attempted: bool,
-) -> bool:
-    if config.credentials.auth_type != "upa":
-        return False
-    if recovery_already_attempted:
-        logger.error(
-            "Onleihe authentication failed again during %s before a poll cycle completed.",
+    login_attempts: int,
+) -> int | None:
+    if config.credentials.auth_type == "upa":
+        if login_attempts >= 1:
+            return None
+        logger.warning(
+            "Onleihe authentication expired during %s; attempting a fresh UPA login.",
             failed_operation,
         )
-        return False
+        login(client, config)
+        logger.info("Onleihe UPA login recovered; retrying the poll cycle.")
+        return 1
+    if config.credentials.auth_type != "open_id" or not config.external_auth.auto_login:
+        return None
+    max_attempts = config.external_auth.max_login_attempts
+    if login_attempts >= max_attempts:
+        raise _login_limit_error(max_attempts) from None
     logger.warning(
-        "Onleihe authentication expired during %s; attempting a fresh UPA login.",
+        "Onleihe authentication expired during %s; attempting automated OIDC login.",
         failed_operation,
     )
-    login(client, config)
-    logger.info("Onleihe UPA login recovered; retrying the poll cycle.")
-    return True
+    attempts = login_attempts
+    while attempts < max_attempts:
+        try:
+            _automatic_login(client, config)
+        except OnleiheAPIError as exc:
+            if suspend_if_maintenance_active(
+                client, config.general.poll_interval_secs, failed_operation=failed_operation
+            ):
+                continue
+            if not isinstance(exc, OnleiheAuthError):
+                raise
+            attempts += 1
+            if attempts >= max_attempts:
+                break
+            logger.error(
+                "Automated OIDC login failed during %s (attempt %d/%d)",
+                failed_operation,
+                attempts,
+                max_attempts,
+            )
+        else:
+            logger.info("Onleihe OIDC login recovered; retrying the poll cycle.")
+            return attempts + 1
+    raise _login_limit_error(max_attempts) from None
 
 
 def media_from_item(
@@ -823,28 +794,6 @@ def fetch_all_watched_media(
     )
 
 
-def display_title(media: WatchedMedia | MediaItem) -> str:
-    title = getattr(media, "title", None) or getattr(media, "product_id", None) or getattr(media, "id", None) or "unknown"
-    subtitle = getattr(media, "subtitle", None)
-    if not subtitle:
-        return str(title)
-    title_text = str(title)
-    subtitle_text = str(subtitle).strip()
-    if not subtitle_text or subtitle_text in title_text:
-        return title_text
-    return f"{title_text} ({subtitle_text})"
-
-
-def format_message(media: WatchedMedia, availability_message: str) -> str:
-    label = media.media_type or "MEDIA"
-    author = f" - {', '.join(media.authors)}" if media.authors else ""
-    return f"[{label}] <b><a href=\"{media.url}\">{display_title(media)}{author}</a></b> {availability_message}"
-
-
-def media_image_urls(media: WatchedMedia | None) -> list[str]:
-    return [media.cover_url] if media and media.cover_url else []
-
-
 def download_acsm_with_gourou(
     *,
     product_id: str,
@@ -900,6 +849,8 @@ def download_acsm_with_gourou(
                     logger.debug("Failed to remove ACSM file %s.", acsm_path, exc_info=True)
             else:
                 logger.info("Keeping ACSM file for debugging: %s", acsm_path)
+    except OnleiheAuthError:
+        raise
     except Exception as exc:
         logger.exception("Unexpected error during download for '%s': %s", title, exc)
         return False, None
@@ -919,6 +870,7 @@ def run_startup_checks(config: AppConfig) -> None:
 
 
 def build_gourou_client(config: AppConfig) -> GourouClient | None:
+    run_startup_checks(config)
     gourou_client = GourouClient(config.gourou)
     if not gourou_client.has_binaries(["acsmdownloader"]):
         logger.warning(
@@ -1247,20 +1199,16 @@ def process_my_media_downloads(
         if downloaded:
             downloaded_media_ids.add(product_id)
             handled += 1
-            if config.gourou.lendings_notify:
-                media = media_from_item(
-                    item,
-                    host=client.host,
-                    source="my-media",
-                    keyword_required=False,
-                    keyword_matched=True,
-                )
-                message = format_message(media, "auto downloaded") if media else f"<b>{product_id}</b> auto downloaded"
+            media = media_from_item(
+                item,
+                host=client.host,
+                source="my-media",
+                keyword_required=False,
+                keyword_matched=True,
+            )
+            if media is not None:
                 notify(
-                    apobj,
-                    message,
-                    attachments=[download_path] if download_path else None,
-                    image_urls=media_image_urls(media),
+                    apobj, config.notification, "my_media_download", media, "auto downloaded", download_path
                 )
     return handled
 
@@ -1315,9 +1263,19 @@ def initialize_onleihe_session(
     lendings_enabled: bool,
     lendings_interval_secs: float,
 ) -> float | None:
+    automatic = config.external_auth.auto_login and config.credentials.auth_type == "open_id"
+    login_attempts = 0
+    authenticated = False
     while True:
         try:
-            login(client, config)
+            if not authenticated:
+                # The watcher uses the same retry budget for refresh failure
+                # and authentication failures while priming its caches.
+                if automatic:
+                    _refresh_session(client, config)
+                else:
+                    login(client, config)
+                authenticated = True
             if config.general.watch_product_ids:
                 config.general.watch_product_ids = normalize_product_watch_ids(
                     client,
@@ -1334,6 +1292,8 @@ def initialize_onleihe_session(
                     downloaded_media_ids,
                     seed_only=True,
                 )
+            except OnleiheAuthError:
+                raise
             except OnleiheAPIError as exc:
                 seeded = 0
                 if suspend_if_maintenance_active(
@@ -1348,6 +1308,20 @@ def initialize_onleihe_session(
                 logger.exception("Failed to prime my-media cache; will retry later: %s", exc)
             logger.info("Primed my-media cache with %d items.", seeded)
             return time.monotonic() + lendings_interval_secs
+        except OnleiheAuthError:
+            if not automatic:
+                if suspend_if_maintenance_active(
+                    client, config.general.poll_interval_secs, failed_operation="Onleihe startup"
+                ):
+                    continue
+                raise
+            attempts = recover_authentication(
+                client, config, failed_operation="startup", login_attempts=login_attempts
+            )
+            if attempts is None:
+                raise
+            login_attempts = attempts
+            authenticated = True
         except OnleiheAPIError:
             if suspend_if_maintenance_active(
                 client,
@@ -1360,19 +1334,54 @@ def initialize_onleihe_session(
 
 def run_loop(config: AppConfig, args: argparse.Namespace) -> None:
     apobj = build_apprise(config)
-    client = create_onleihe_client(config)
+    with forward_logs(apobj, config.notification.log_level):
+        try:
+            if args.test_notification or config.notification.test_notification:
+                send_notification(apobj, "Onleiharr test notification", title="Onleiharr: Test")
+            _watch(config, args, apobj)
+        except OnleiheAuthError:
+            if config.credentials.auth_type == "open_id":
+                notify_external_auth_required(apobj, config)
+            else:
+                logger.critical("Onleihe authentication failed. Check your UPA credentials.")
+            raise
+        except OnleiheAPIError as exc:
+            logger.critical(
+                "Watcher stopped after an Onleihe API failure (%s). Check service availability.",
+                exc.status_code or type(exc).__name__,
+            )
+            raise
+        except ConfigError:
+            logger.critical("Watcher stopped due to a configuration error. Check your settings.")
+            raise
+        except Exception:
+            logger.critical("Unexpected watcher failure. Check the local logs.", exc_info=True)
+            raise
+
+
+def notify_external_auth_required(apobj: apprise.Apprise | None, config: AppConfig) -> None:
+    logger.critical(
+        "Onleihe login required. Renew the session and restart the watcher.",
+        extra={
+            "notification_title": "Onleiharr: Anmeldung erneuern",
+            "notification_body": external_auth_message(config) if apobj is not None else None,
+        },
+    )
+
+
+def _watch(config: AppConfig, args: argparse.Namespace, apobj: apprise.Apprise | None) -> None:
     gourou_client = build_gourou_client(config)
+    client = create_onleihe_client(config)
 
     known_media_ids: set[str] = set()
     primed_sources: set[str] = set()
     rented_media_ids: set[str] = set()
     downloaded_media_ids: set[str] = set()
     first_run = True
-    test_notify = args.test_notification or config.notification.test_notification
     lendings_interval_secs = float(config.gourou.lendings_poll_interval_secs)
     lendings_enabled = gourou_client is not None and lendings_interval_secs > 0
     lendings_next_check_ts: float | None = None
-    auth_recovery_attempted = False
+    login_attempts = 0
 
     try:
         lendings_next_check_ts = initialize_onleihe_session(
@@ -1389,14 +1398,15 @@ def run_loop(config: AppConfig, args: argparse.Namespace) -> None:
             try:
                 poll_result = fetch_all_watched_media(client, config, log_summary=first_run)
             except OnleiheAuthError:
-                if not recover_upa_authentication(
+                new_attempts = recover_authentication(
                     client,
                     config,
                     failed_operation="watch poll",
-                    recovery_already_attempted=auth_recovery_attempted,
-                ):
+                    login_attempts=login_attempts,
+                )
+                if new_attempts is None:
                     raise
-                auth_recovery_attempted = True
+                login_attempts = new_attempts
                 continue
             if poll_result.errors and suspend_if_maintenance_active(
                 client,
@@ -1438,13 +1448,6 @@ def run_loop(config: AppConfig, args: argparse.Namespace) -> None:
                     len(primed_sources),
                     int(config.general.poll_interval_secs),
                 )
-                if test_notify and current_media_list:
-                    media = current_media_list[-1]
-                    notify(
-                        apobj,
-                        format_message(media, "test notification"),
-                        image_urls=media_image_urls(media),
-                    )
             else:
                 if newly_primed_sources:
                     logger.info(
@@ -1475,15 +1478,13 @@ def run_loop(config: AppConfig, args: argparse.Namespace) -> None:
                             downloaded_media_ids,
                         )
                         notification_succeeded = notify(
-                            apobj,
-                            format_message(media, message),
-                            attachments=[download_path] if download_path else None,
-                            image_urls=media_image_urls(media),
+                            apobj, config.notification, "new_media", media, message, download_path
                         )
                         if not notification_succeeded:
                             logger.error(
                                 "Notification for '%s' failed; leaving it new for a retry.",
                                 media.title,
+                                extra={"local_only": True},
                             )
                             continue
                         processed_media_ids.add(product_id)
@@ -1500,14 +1501,15 @@ def run_loop(config: AppConfig, args: argparse.Namespace) -> None:
                         )
                         break
                     except OnleiheAuthError:
-                        if not recover_upa_authentication(
+                        new_attempts = recover_authentication(
                             client,
                             config,
                             failed_operation=f"handling media '{media.title}'",
-                            recovery_already_attempted=auth_recovery_attempted,
-                        ):
+                            login_attempts=login_attempts,
+                        )
+                        if new_attempts is None:
                             raise
-                        auth_recovery_attempted = True
+                        login_attempts = new_attempts
                         restart_poll_after_auth_recovery = True
                         break
                     except OnleiheAPIError as exc:
@@ -1537,14 +1539,15 @@ def run_loop(config: AppConfig, args: argparse.Namespace) -> None:
                     )
                     logger.debug("My-media scan handled %d items.", count)
                 except OnleiheAuthError:
-                    if not recover_upa_authentication(
+                    new_attempts = recover_authentication(
                         client,
                         config,
                         failed_operation="my-media scan",
-                        recovery_already_attempted=auth_recovery_attempted,
-                    ):
+                        login_attempts=login_attempts,
+                    )
+                    if new_attempts is None:
                         raise
-                    auth_recovery_attempted = True
+                    login_attempts = new_attempts
                     continue
                 except OnleiheAPIError as exc:
                     if not suspend_if_maintenance_active(
@@ -1561,12 +1564,8 @@ def run_loop(config: AppConfig, args: argparse.Namespace) -> None:
                 logger.info("--once set; exiting after first iteration")
                 break
 
-            auth_recovery_attempted = False
+            login_attempts = 0
             time.sleep(config.general.poll_interval_secs)
-    except OnleiheAuthError:
-        if config.credentials.auth_type == "open_id":
-            notify_external_auth_required(apobj, config)
-        raise
     finally:
         client.close()
 
@@ -1595,7 +1594,7 @@ def main(argv: list[str] | None = None) -> int:
         f"||  OOO   N   N  LLLLL  EEEEE  I  H   H  A   A  R   R  R   R  || {version}",
     ]
     for line in banner_lines:
-        logger.info(line)
+        logger.info("%s", line)
 
     if args.install_user_systemd:
         ensure_config_or_exit(config_path, allow_wizard=not args.no_wizard)
@@ -1647,8 +1646,6 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.interval is not None:
         config.general.poll_interval_secs = args.interval
-    if args.test_notification:
-        config.notification.test_notification = True
 
     if args.external_login:
         if config.credentials.auth_type != "open_id":
@@ -1659,9 +1656,9 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         with create_onleihe_client(config) as client:
             login_flow = external_login_browser if args.login_browser else external_login_manual
+            # login_open_id persists the session via the client callback.
             session = login_flow(client)
             session_path = config.credentials.session_path or default_session_path(config.config_path)
-            save_session(session_path, session)
             if session.expires_at:
                 logger.info(
                     "Onleihe access token expires in approximately %d minutes; refresh is automatic.",
@@ -1694,18 +1691,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     logger.debug("Configured product watch ids: %s", config.general.watch_product_ids)
 
-    run_startup_checks(config)
-
     try:
         run_loop(config, args)
-    except OnleiheAuthError as exc:
-        logger.error("Onleihe authentication failed: %s", exc)
-        return 1
-    except OnleiheAPIError as exc:
-        logger.error("Onleihe API startup error: %s", exc)
-        return 1
-    except ConfigError as exc:
-        logger.error("Configuration error: %s", exc)
+    except (OnleiheAPIError, ConfigError):
         return 1
     except KeyboardInterrupt:
         logger.info("Interrupted by user")
