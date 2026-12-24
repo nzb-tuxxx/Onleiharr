@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import logging
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -235,13 +236,16 @@ def test_normalize_product_watch_ids_drops_initial_not_found_ids(caplog):
     assert "disabling this watch target" in caplog.text
 
 
-def test_fetch_all_watched_media_logs_not_found_without_traceback(caplog):
+@pytest.mark.parametrize("status_code", [404, 500])
+def test_fetch_all_watched_media_logs_not_found_without_traceback(
+    caplog: pytest.LogCaptureFixture, status_code: int
+) -> None:
     class Client(FakeClient):
         def get_product(self, product_id: str, *, include_user_context: bool = True) -> ProductDetails:
             if product_id == "missing":
                 raise OnleiheNotFoundError(
                     "not found",
-                    status_code=500,
+                    status_code=status_code,
                     payload={"messageId": "no-such-element"},
                 )
             return super().get_product(product_id, include_user_context=include_user_context)
@@ -257,7 +261,11 @@ def test_fetch_all_watched_media_logs_not_found_without_traceback(caplog):
 
     assert result.media == []
     assert result.errors == 1
-    assert "no longer exists" in caplog.text
+    assert (
+        "onleiharr.cli",
+        logging.WARNING,
+        "Product watch missing not found; skipping this poll: not found",
+    ) in caplog.record_tuples
     assert "Traceback" not in caplog.text
 
 
