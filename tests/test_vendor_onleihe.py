@@ -6,6 +6,7 @@ from typing import Any
 import httpx2
 import pytest
 
+from onleiharr._vendor.onleihe.client import DEFAULT_USER_AGENT
 from onleiharr._vendor.onleihe.client import OnleiheClient
 from onleiharr._vendor.onleihe.exceptions import OnleiheAPIError
 from onleiharr._vendor.onleihe.exceptions import OnleiheAuthError
@@ -382,6 +383,19 @@ def test_download_rejects_insecure_http_url():
 
     with pytest.raises(ValueError, match="absolute HTTPS URL"):
         client.download_acsm("http://external-download.invalid/book.acsm")
+
+
+def test_api_request_sends_default_user_agent() -> None:
+    received: list[str] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        received.append(request.headers["User-Agent"])
+        return httpx2.Response(404)
+
+    with httpx2.Client(transport=httpx2.MockTransport(handler)) as http_client:
+        OnleiheClient(client=http_client).maintenance_active()
+
+    assert received == [DEFAULT_USER_AGENT]
 
 
 def test_maintenance_active_uses_rest_status_code():
