@@ -746,7 +746,9 @@ def fetch_all_watched_media(
             media.extend(product_media)
         except OnleiheNotFoundError as exc:
             errors += 1
-            logger.error("Product watch %s no longer exists; skipping this poll: %s", product_id, exc)
+            logger.warning(
+                "Product watch %s not found; skipping this poll: %s", product_id, exc
+            )
         except OnleiheAuthError:
             raise
         except Exception as exc:
