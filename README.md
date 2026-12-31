@@ -260,7 +260,7 @@ log_level = "CRITICAL"
 
 `new_media` includes the result of automatic lending or reservation. `my_media_download` applies to subsequent downloads from the My Media poller. Both use HTML and attach files or covers when supported. Disabling an event leaves polling, lending, reservations and downloads active.
 
-Add `unmatched_media` to `[notification].events` to receive availability notices for other new titles in watched categories. Each notice can include a cover. These titles never trigger an automatic loan, reservation or download through that category. Each category still needs at least one keyword. The first successful poll of each watch sets the baseline silently.
+Add `unmatched_media` to `[notification].events` to receive availability notices for other new titles in watched categories. These notices use the title `Onleihe: Unmatched media` and can include a cover. These titles never trigger an automatic loan, reservation or download through that category. Each category still needs at least one keyword. The first successful poll of each watch sets the baseline silently.
 
 Set `notify_unmatched = false` in any `[[watch_categories]]` table to exclude that watch from these extra notices. The default is `true`, which only takes effect when the event is enabled globally. Overlapping watches produce one notice per product. A product watch or keyword match takes priority, even when `new_media` is disabled. A later keyword match can still trigger the usual account action.
 

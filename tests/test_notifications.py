@@ -320,3 +320,20 @@ def test_file_attachment_switch(
     assert notifications.notify(target, config.notification, event, media, "ok", file)
     assert server.notify.call_args.kwargs["attach"] == [str(file) if attach else media.cover_url]
     assert file.exists()
+
+
+@pytest.mark.parametrize(
+    ("event", "title"),
+    [
+        ("new_media", "Onleihe: New media"),
+        ("my_media_download", "Onleihe: New media"),
+        ("unmatched_media", "Onleihe: Unmatched media"),
+    ],
+)
+def test_media_notification_title(
+    config: AppConfig, target: Mock, event: str, title: str
+) -> None:
+    config.notification.events = frozenset({event})
+    media = Mock(title="Book", authors=[], cover_url=None)
+    assert notifications.notify(target, config.notification, event, media, "available", None)
+    assert target.notify.call_args.kwargs["title"] == title

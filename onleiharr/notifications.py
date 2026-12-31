@@ -19,6 +19,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_MEDIA_TITLE = "Onleihe: New media"
+
 
 def build_apprise(config: AppConfig) -> apprise.Apprise | None:
     apobj = apprise.Apprise()
@@ -99,6 +101,7 @@ def notify(
         format_message(media, message),
         attachments=[download_path] if download_path and settings.attach_downloads else None,
         image_urls=media_image_urls(media),
+        title="Onleihe: Unmatched media" if event == "unmatched_media" else DEFAULT_MEDIA_TITLE,
     )
 
 
@@ -108,7 +111,7 @@ def send_notification(
     attachments: Iterable[Path | str] | None = None,
     image_urls: Iterable[str] | None = None,
     *,
-    title: str = "Onleihe: New media",
+    title: str = DEFAULT_MEDIA_TITLE,
 ) -> bool:
     try:
         if _deliver(apobj, message, attachments, image_urls, title=title):
