@@ -1132,6 +1132,25 @@ def test_matches_filter_uses_title_subtitle_and_authors():
     assert not matches_filter(item, ["python"])
 
 
+@pytest.mark.parametrize("mode", ["contains", "word_start"])
+@pytest.mark.parametrize(
+    ("title", "subtitle", "authors", "keyword"),
+    [
+        ("c´t 01/2027", None, [], "C'T"),
+        ("Zeitschrift", "Sonderheft c't", [], "c’t"),
+        ("Roman", None, ["Jane O’Connor"], "o'connor"),
+        ("Roman", None, ["Jane O'Connor"], "O´Connor"),
+    ],
+)
+def test_keyword_apostrophes(
+    mode: str, title: str, subtitle: str | None, authors: list[str], keyword: str
+) -> None:
+    item = MediaItem("book", "book", title, subtitle, "E_BOOK", authors=authors)
+    assert matches_filter(item, [keyword], mode=mode)
+    assert not matches_filter(item, ["ct", "oconnor"], mode=mode)
+    assert (item.title, item.subtitle, item.authors) == (title, subtitle, authors)
+
+
 @pytest.mark.parametrize(
     ("title", "subtitle", "keyword"),
     [
@@ -1140,6 +1159,7 @@ def test_matches_filter_uses_title_subtitle_and_authors():
         ("African Comfort Food", "Authentisches Streetfood", "etf"),
         ("cafe\N{COMBINING ACUTE ACCENT}test", None, "test"),
         ("İtest", None, "test"),
+        ("abc´t", None, "c't"),
     ],
 )
 def test_word_start_mode_rejects_keyword_inside_word(title, subtitle, keyword):

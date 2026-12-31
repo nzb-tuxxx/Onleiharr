@@ -61,6 +61,8 @@ from onleiharr.wizard import run_first_start_wizard
 logger = logging.getLogger(__name__)
 
 DRM_ACK_TOKEN = "I_UNDERSTAND"
+# Catalogue titles sometimes use a spacing accent for an apostrophe, as in c´t.
+KEYWORD_APOSTROPHES = str.maketrans(dict.fromkeys("´`’‘ʼ′", "'"))
 PRODUCT_ID_RE = re.compile(r"^[0-9a-fA-F]{24}$")
 
 
@@ -336,18 +338,17 @@ def matches_filter(
         getattr(media, "subtitle", None),
         " ".join(getattr(media, "authors", []) or []),
     ]
-    entries = [entry for entry in filters if entry]
+    entries = [entry.translate(KEYWORD_APOSTROPHES) for entry in filters if entry]
+    values = (str(value).translate(KEYWORD_APOSTROPHES) for value in fields if value)
     if mode == KEYWORD_MATCH_CONTAINS:
-        haystack = " ".join(str(field) for field in fields if field).lower()
+        haystack = " ".join(values).lower()
         return any(entry.lower() in haystack for entry in entries)
     if mode != KEYWORD_MATCH_WORD_START:
         raise ValueError(f"Unsupported keyword match mode: {mode}")
 
     keywords = [entry.casefold() for entry in entries]
-    for value in fields:
-        if not value:
-            continue
-        haystack = str(value).casefold()
+    for value in values:
+        haystack = value.casefold()
         for keyword in keywords:
             start = haystack.find(keyword)
             while start >= 0:
