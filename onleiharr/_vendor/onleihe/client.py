@@ -490,6 +490,28 @@ class OnleiheClient:
             "sort": sort if sort is not None else list(NEWEST_PUBLICATION_SORT),
         }
 
+    def search_thema_categories(
+        self,
+        codes: list[str],
+        *,
+        sort: list[dict[str, Any]],
+        post_filters: list[dict[str, Any]],
+    ) -> SearchResultPage:
+        if not codes or not all(code.strip() for code in codes):
+            raise ValueError("At least one Thema code is required")
+        hierarchy = {
+            "field": "themaCategories.id",
+            "values": codes,
+            "type": "HIERARCHY",
+            "operator": "OR",
+        }
+        return self.search_media(
+            size=DEFAULT_SEARCH_SIZE,
+            sort=sort,
+            post_filters=[hierarchy, *post_filters],
+            require_login=False,
+        )
+
     def search_category_elements(
         self,
         category_element_ids: list[str],

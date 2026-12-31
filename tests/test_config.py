@@ -525,3 +525,34 @@ def test_invalid_action_limit(tmp_path: Path, value: str) -> None:
     body = base_config().replace("[general]", f"[general]\nmax_action_attempts = {value}")
     with pytest.raises(ConfigError, match="max_action_attempts"):
         load_config(write_config(tmp_path, body), env={})
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "categoryId=", "categoryId=U,", "categoryId=%20", "categoryId=U&categories=[]",
+        "categoryId=U&themaCategory=F", "categories=broken", "categories=[]",
+        "categories=[null]", "mediaType=E_MAGAZINE",
+    ],
+)
+def test_invalid_category_urls(tmp_path: Path, query: str) -> None:
+    body = base_config().replace('category_ids = ["cat-1"]', "").replace(
+        "categories=%5B%22cat-2%22%2C%22cat-1%22%5D", query
+    )
+    with pytest.raises(ConfigError):
+        load_config(write_config(tmp_path, body), env={})
+
+
+def test_thema_watch_is_separate_from_tree_ids(tmp_path: Path) -> None:
+    body = base_config().replace(
+        "categories=%5B%22cat-2%22%2C%22cat-1%22%5D",
+        "categoryId=U,F&categoryId=U&sortField=publicationDate&mediaType=E_MAGAZINE",
+    )
+    with pytest.raises(ConfigError, match="separate"):
+        load_config(write_config(tmp_path, body), env={})
+    body = body.replace('category_ids = ["cat-1"]', "")
+    watch = load_config(write_config(tmp_path, body), env={}).general.watch_categories[0]
+    assert watch.category_ids == []
+    assert watch.thema_codes == ["U", "F"]
+    assert watch.media_types == ["E_MAGAZINE"]
+    assert watch.sort_field == "publicationDate"

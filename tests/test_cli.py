@@ -2326,3 +2326,32 @@ def test_auth_recovery_after_accepted_lend_only_checks_account(
     watcher.get_my_media_items.assert_called_once()
     cli.external_login_automated.assert_called_once()
     assert "check manually" in notify.call_args.args[4]
+
+
+def test_thema_hierarchy_preserves_filters_and_keyword_matching(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    watch = WatchCategory(
+        category_ids=[], thema_codes=["U", "F"], keywords=["python"],
+        media_types=["E_MAGAZINE"], filters=[{"field": "language", "values": ["ger"]}],
+    )
+    with cli.OnleiheClient(onleihe_id="oid") as client:
+        client.session = cli.SessionState(access_token="dummy")
+        post = Mock(return_value={"content": [
+            {"product": {"id": "1", "title": "Python", "mediaType": "E_MAGAZINE"}},
+            {"product": {"id": "2", "title": "Other", "mediaType": "E_MAGAZINE"}},
+        ]})
+        monkeypatch.setattr(client, "_post", post)
+        result = fetch_category_watch_media(client, watch)
+        assert [media.product_id for media in result.media] == ["1"]
+        body = post.call_args.kwargs["json"]
+        assert body["size"] == 50
+        assert body["sort"] == [{"field": watch.sort_field, "order": "DESC"}]
+        assert body["postFilters"] == [
+            {"field": "themaCategories.id", "values": ["U", "F"], "type": "HIERARCHY", "operator": "OR"},
+            {"field": "mediaType", "values": ["E_MAGAZINE"]},
+            {"field": "language", "values": ["ger"]},
+        ]
+        with pytest.raises(ValueError):
+            client.search_thema_categories([], sort=[], post_filters=[])
+        post.assert_called_once()

@@ -1,6 +1,10 @@
 from __future__ import annotations
 
 import stat
+from pathlib import Path
+from unittest.mock import Mock
+
+import pytest
 
 import onleiharr.wizard as wizard
 from onleiharr._vendor.onleihe import Library
@@ -142,3 +146,27 @@ def test_curses_library_selection_loads_host_libraries_before_typing(tmp_path, m
 
     assert selected == munich
     assert any("Münchner Stadtbibliothek" in line for line in screen.lines)
+
+
+@pytest.mark.parametrize("curses_mode", [False, True])
+def test_category_wizard_rejects_mixed_watch_then_accepts_thema(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, curses_mode: bool
+) -> None:
+    instance = FirstStartWizard(tmp_path / "test.toml", version="test")
+    thema = "https://niedersachsen.onleihe.de/search?categoryId=U"
+    answers = Mock(side_effect=[True, True, False])
+    entries = Mock(side_effect=[[thema, wizard.CATEGORY_EXAMPLE], [thema], ["Python"]])
+    if curses_mode:
+        monkeypatch.setattr(instance, "_curses_confirm", answers)
+        monkeypatch.setattr(instance, "_curses_input", Mock(return_value="Books"))
+        monkeypatch.setattr(instance, "_curses_multiline", entries)
+        monkeypatch.setattr(instance, "_curses_page", Mock())
+        watches = instance._curses_category_watches(Mock())
+    else:
+        monkeypatch.setattr(wizard, "_prompt_bool", answers)
+        monkeypatch.setattr(wizard, "_prompt", Mock(return_value="Books"))
+        monkeypatch.setattr(instance, "_line_list", entries)
+        watches = instance._line_category_watches()
+    assert watches == [
+        {"description": "Books", "category_urls": [thema], "keywords": ["Python"]}
+    ]

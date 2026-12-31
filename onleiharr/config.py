@@ -54,6 +54,11 @@ class WatchCategory:
     filters: list[dict[str, Any]] = field(default_factory=list)
     sort_field: str = DEFAULT_CATEGORY_SORT_FIELD
     sort_order: str = "DESC"
+    thema_codes: list[str] = field(default_factory=list)
+
+    @property
+    def label(self) -> str:
+        return self.description or ",".join((self.category_ids or self.thema_codes)[:2])
 
 
 @dataclass
@@ -433,29 +438,26 @@ def _load_watch_categories(raw_categories: Any) -> list[WatchCategory]:
             raise ConfigError(f"watch_categories entry {index} must be a table.")
         category_ids = _string_list(raw.get("category_ids"))
         category_urls = _string_list(raw.get("category_urls"))
-        extracted_ids: list[str] = []
+        merged_ids, thema_codes = resolve_watch_categories(category_urls, category_ids)
         media_types = _string_list(raw.get("media_types"))
         filters = _dict_list(raw.get("filters"))
         configured_sort_field = _optional_str(raw.get("sort_field"))
         sort_field = configured_sort_field or DEFAULT_CATEGORY_SORT_FIELD
         for url in category_urls:
-            extracted_ids.extend(extract_category_ids_from_url(url))
             options = extract_category_options_from_url(url)
             media_types.extend(options.media_types)
             filters.extend(options.filters)
             if options.sort_field and configured_sort_field is None:
                 sort_field = options.sort_field
-        merged_ids = _dedupe([*category_ids, *extracted_ids])
-        if not merged_ids:
-            raise ConfigError(
-                f"watch_categories entry {index} needs category_ids or category_urls with categories=."
-            )
+        if thema_codes and any(item.get("field") == "themaCategories.id" for item in filters):
+            raise ConfigError("Use categoryId= without additional Thema filters.")
         keywords = _string_list(raw.get("keywords"))
         if not keywords:
             raise ConfigError(f"watch_categories entry {index} needs at least one keyword.")
         categories.append(
             WatchCategory(
                 category_ids=merged_ids,
+                thema_codes=thema_codes,
                 category_urls=category_urls,
                 keywords=keywords,
                 description=_optional_str(raw.get("description")),
@@ -536,8 +538,45 @@ FILTER_QUERY_ALIASES = {
 }
 
 
+def resolve_watch_categories(
+    urls: list[str], category_ids: list[str] | None = None
+) -> tuple[list[str], list[str]]:
+    """Validate a whole watch, including combinations across URLs."""
+    ids = list(category_ids or [])
+    codes: list[str] = []
+    for url in urls:
+        try:
+            parsed = urlparse(url)
+        except ValueError as exc:
+            raise ConfigError("Invalid category URL.") from exc
+        query = parse_qs(parsed.query, keep_blank_values=True)
+        if parsed.scheme != "https" or not parsed.hostname:
+            raise ConfigError("Use an HTTPS category URL.")
+        if "categoryId" in query:
+            if "categories" in query or any(
+                FILTER_QUERY_ALIASES.get(key, key) == "themaCategories.id" for key in query
+            ):
+                raise ConfigError("Ambiguous category URL. Use only categoryId=.")
+            for value in query["categoryId"]:
+                for part in value.split(","):
+                    code = part.strip()
+                    if not code.isascii() or not code.isalnum():
+                        raise ConfigError("Invalid categoryId= code.")
+                    codes.append(code)
+        else:
+            extracted = extract_category_ids_from_url(url)
+            if not extracted:
+                raise ConfigError("Each category URL needs categories= or categoryId=.")
+            ids.extend(extracted)
+    if ids and codes:
+        raise ConfigError("Use separate watches for categoryId= and category_ids or categories=.")
+    if not ids and not codes:
+        raise ConfigError("A watch needs category_ids or category_urls with categories= or categoryId=.")
+    return _dedupe(ids), _dedupe(codes)
+
+
 def extract_category_ids_from_url(url: str) -> list[str]:
-    query = parse_qs(urlparse(url).query)
+    query = parse_qs(urlparse(url).query, keep_blank_values=True)
     values = query.get("categories")
     if not values:
         return []
@@ -546,10 +585,12 @@ def extract_category_ids_from_url(url: str) -> list[str]:
         try:
             parsed = json.loads(value)
         except json.JSONDecodeError as exc:
-            raise ConfigError(f"Invalid categories= JSON in category URL: {url}") from exc
-        if not isinstance(parsed, list):
-            raise ConfigError(f"Invalid categories= value in category URL: {url}")
-        ids.extend(str(item) for item in parsed if str(item).strip())
+            raise ConfigError("Invalid categories= JSON in category URL.") from exc
+        if not isinstance(parsed, list) or not parsed or not all(
+            isinstance(item, str) and item.strip() for item in parsed
+        ):
+            raise ConfigError("Expected a non-empty list of category IDs in categories=.")
+        ids.extend(item.strip() for item in parsed)
     return ids
 
 

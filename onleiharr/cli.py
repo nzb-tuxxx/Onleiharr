@@ -659,19 +659,23 @@ def fetch_category_watch_media(
     source: str | None = None,
     keyword_match_mode: str = DEFAULT_KEYWORD_MATCH_MODE,
 ) -> CategoryWatchResult:
-    body = client.build_category_search_body(
-        watch.category_ids,
-        sort=[{"field": watch.sort_field, "order": watch.sort_order}],
-    )
-    post_filters = list(body.get("postFilters", []))
+    sort = [{"field": watch.sort_field, "order": watch.sort_order}]
+    post_filters: list[dict[str, object]] = []
     if watch.media_types:
         post_filters.append({"field": "mediaType", "values": watch.media_types})
     post_filters.extend(watch.filters)
-    if post_filters:
-        body["postFilters"] = merge_filters(post_filters)
-    result = client.search_media(raw_body=body, require_login=False)
+    if watch.thema_codes:
+        result = client.search_thema_categories(
+            watch.thema_codes, sort=sort, post_filters=merge_filters(post_filters)
+        )
+    else:
+        body = client.build_category_search_body(watch.category_ids, sort=sort)
+        filters = [*body.get("postFilters", []), *post_filters]
+        if filters:
+            body["postFilters"] = merge_filters(filters)
+        result = client.search_media(raw_body=body, require_login=False)
     media: list[WatchedMedia] = []
-    source = source or f"category:{watch.description or ','.join(watch.category_ids[:2])}"
+    source = source or f"category:{watch.label}"
     total = len(result.items)
     for item in result.items:
         keyword_matched = matches_filter(item, watch.keywords, mode=keyword_match_mode)
@@ -756,7 +760,7 @@ def fetch_all_watched_media(
             errors += 1
             logger.exception("Failed to fetch product watch %s: %s", product_id, exc)
     for index, watch in enumerate(config.general.watch_categories):
-        label = watch.description or ",".join(watch.category_ids[:2])
+        label = watch.label
         source = f"category:{index}:{label}"
         try:
             category_result = fetch_category_watch_media(
@@ -789,7 +793,7 @@ def fetch_all_watched_media(
             raise
         except Exception as exc:
             errors += 1
-            logger.exception("Failed to fetch category watch %s: %s", watch.description or watch.category_ids, exc)
+            logger.exception("Failed to fetch category watch %s: %s", watch.label, exc)
     return WatchPollResult(
         media=media,
         errors=errors,

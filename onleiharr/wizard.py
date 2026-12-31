@@ -17,7 +17,12 @@ from onleiharr._vendor.onleihe import (
     SessionState,
 )
 from onleiharr.auth import default_session_path, external_login_manual, save_session
-from onleiharr.config import KEYWORD_MATCH_WORD_START, ensure_default_config
+from onleiharr.config import (
+    KEYWORD_MATCH_WORD_START,
+    ConfigError,
+    ensure_default_config,
+    resolve_watch_categories,
+)
 
 try:
     import curses
@@ -578,12 +583,17 @@ class FirstStartWizard:
 
     def _line_category_watches(self) -> list[dict[str, list[str] | str]]:
         print()
-        print("Category watches are optional. Paste browser search URLs with categories=.")
+        print("Category watches are optional. Paste browser search URLs with categories= or categoryId=.")
         print(f"Example Sachbuch & Ratgeber URL: {CATEGORY_EXAMPLE}")
         watches: list[dict[str, list[str] | str]] = []
         while _prompt_bool("Add a category watch?", default=False, back=True):
             description = _prompt("Description", default="Category watch", back=True)
             urls = self._line_list("Category URL")
+            try:
+                resolve_watch_categories(urls)
+            except ConfigError as exc:
+                print(f"{exc} Please add the watch again.")
+                continue
             keywords = self._line_list("Keyword")
             if urls and keywords:
                 watches.append({"description": description, "category_urls": urls, "keywords": keywords})
@@ -795,8 +805,13 @@ class FirstStartWizard:
             urls = self._curses_multiline(
                 screen,
                 "Category URLs",
-                ["Paste browser search URLs with categories=.", "Example Sachbuch & Ratgeber:", CATEGORY_EXAMPLE],
+                ["Paste browser search URLs with categories= or categoryId=.", "Example Sachbuch & Ratgeber:", CATEGORY_EXAMPLE],
             )
+            try:
+                resolve_watch_categories(urls)
+            except ConfigError as exc:
+                self._curses_page(screen, [str(exc), "Press Enter to add the watch again."])
+                continue
             keywords = self._curses_multiline(screen, "Keywords", ["One keyword per line."])
             if urls and keywords:
                 watches.append({"description": description, "category_urls": urls, "keywords": keywords})
