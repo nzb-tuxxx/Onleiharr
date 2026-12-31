@@ -942,8 +942,8 @@ def test_run_loop_keeps_healthy_watches_active_and_primes_recovered_watch(monkey
         except StopIteration:
             raise EndTestLoop from None
 
-    def handle_media(media, *args, **kwargs):
-        handled_ids.append(media.product_id)
+    def handle_media(pending, *args, **kwargs):
+        handled_ids.append(pending.media.product_id)
         return "handled", None
 
     config = SimpleNamespace(
@@ -1074,14 +1074,14 @@ def test_run_loop_retries_notification_without_repeating_lend(monkeypatch):
             raise EndTestLoop from None
 
     def handle_media(
-        media,
+        pending,
         client,
-        config,
         gourou_client,
         rented_media_ids,
         downloaded_media_ids,
     ):
         nonlocal lend_attempts
+        media = pending.media
         if media.product_id in rented_media_ids:
             return "already handled this run", None
         lend_attempts += 1
@@ -1222,9 +1222,8 @@ def test_available_media_reserves_when_lend_fails_because_unavailable():
     client = Client()
     handled_ids: set[str] = set()
     message, download_path = maybe_lend_or_reserve(
-        watched_media(product_id="book-1", available=True),
+        cli.PendingAction(watched_media(product_id="book-1", available=True)),
         client,  # type: ignore[arg-type]
-        config=None,  # type: ignore[arg-type]
         gourou_client=None,
         rented_media_ids=handled_ids,
         downloaded_media_ids=set(),
@@ -1258,9 +1257,8 @@ def test_available_media_does_not_reserve_during_maintenance():
 
     with pytest.raises(cli.MaintenanceDetectedError):
         maybe_lend_or_reserve(
-            watched_media(product_id="book-1", available=True),
+            cli.PendingAction(watched_media(product_id="book-1", available=True)),
             client,  # type: ignore[arg-type]
-            config=None,  # type: ignore[arg-type]
             gourou_client=None,
             rented_media_ids=set(),
             downloaded_media_ids=set(),
@@ -1284,9 +1282,8 @@ def test_any_lend_api_error_checks_maintenance():
 
     with pytest.raises(cli.MaintenanceDetectedError):
         maybe_lend_or_reserve(
-            watched_media(product_id="book-1", available=True),
+            cli.PendingAction(watched_media(product_id="book-1", available=True)),
             client,  # type: ignore[arg-type]
-            config=None,  # type: ignore[arg-type]
             gourou_client=None,
             rented_media_ids=set(),
             downloaded_media_ids=set(),
@@ -1312,9 +1309,8 @@ def test_available_media_does_not_reserve_after_auth_lend_error():
 
     try:
         maybe_lend_or_reserve(
-            watched_media(product_id="book-1", available=True),
+            cli.PendingAction(watched_media(product_id="book-1", available=True)),
             client,  # type: ignore[arg-type]
-            config=None,  # type: ignore[arg-type]
             gourou_client=None,
             rented_media_ids=set(),
             downloaded_media_ids=set(),
@@ -2238,10 +2234,13 @@ def test_uncertain_action_only_retries_delivery(
     monkeypatch.setattr(cli, "notify", notify)
     pending = cli.PendingAction(item)
     args = (pending, watcher, oidc_config, None, None, set(), set())
-    assert not cli.process_watch_action(*args, listed=True)
+    checks = 1 if confirmed else 3
+    for _ in range(checks):
+        notify.assert_not_called()
+        assert not cli.process_watch_action(*args, listed=True)
     assert cli.process_watch_action(*args, listed=False)
     watcher.lend.assert_called_once()
-    watcher.get_my_media_items.assert_called_once()
+    assert watcher.get_my_media_items.call_count == checks
     assert notify.call_args_list[0] == notify.call_args_list[1]
     assert ("confirmed" if confirmed else "check manually") in notify.call_args.args[4]
 
@@ -2310,8 +2309,13 @@ def test_retry_depends_on_submission(
         settled = cli.process_watch_action(*args, listed=True)
         assert len(requests) == (2 if failure == "refresh_401" else 1)
         if failure in {"read", "write", "server"}:
+            checks = 3 if available else 1
+            for _ in range(checks - 1):
+                assert not settled
+                settled = cli.process_watch_action(*args, listed=False)
             assert settled
-            check.assert_called_once()
+            assert check.call_count == checks
+            assert len(requests) == 1
             assert pending.retry_at is None
         else:
             assert not settled
@@ -2336,7 +2340,7 @@ def test_auth_recovery_after_accepted_lend_only_checks_account(
     cli.fetch_all_watched_media.side_effect = [
         cli.WatchPollResult([], successful_sources={"test"}),
         cli.WatchPollResult([media]),
-        cli.WatchPollResult([]),
+        *[cli.WatchPollResult([])] * 3,
         KeyboardInterrupt,
     ]
     notify = Mock(return_value=True)
@@ -2344,7 +2348,7 @@ def test_auth_recovery_after_accepted_lend_only_checks_account(
     with pytest.raises(KeyboardInterrupt):
         cli.run_loop(oidc_config, SimpleNamespace(test_notification=False, once=False))
     watcher.lend.assert_called_once()
-    watcher.get_my_media_items.assert_called_once()
+    assert watcher.get_my_media_items.call_count == 3
     cli.external_login_automated.assert_called_once()
     assert "check manually" in notify.call_args.args[4]
 
@@ -2386,10 +2390,13 @@ def test_unconfirmed_job_checks_account_before_reporting(
     notify = Mock(return_value=True)
     monkeypatch.setattr(cli, "notify", notify)
     pending = cli.PendingAction(watched_media(product_id="book", available=True))
-    assert cli.process_watch_action(
-        pending, watcher, oidc_config, None, None, set(), set(), listed=True
-    )
-    watcher.get_my_media_items.assert_called_once()
+    args = (pending, watcher, oidc_config, None, None, set(), set())
+    for _ in range(2):
+        assert not cli.process_watch_action(*args, listed=True)
+        notify.assert_not_called()
+    assert cli.process_watch_action(*args, listed=True)
+    watcher.lend.assert_called_once()
+    assert watcher.get_my_media_items.call_count == 3
     watcher.reserve.assert_not_called()
     assert "outcome unknown" in notify.call_args.args[4]
 
@@ -2564,3 +2571,77 @@ def test_unmatched_notice_does_not_block_later_keyword_match(
     assert len(messages) == 2
     assert "Travel" in messages[0] and "available" in messages[0]
     assert "Japan" in messages[1] and "auto lent" in messages[1]
+
+
+@pytest.mark.parametrize("checks", [2, 3])
+def test_delayed_loan_confirmation_after_title_disappears(
+    watcher: Mock, oidc_config: AppConfig, monkeypatch: pytest.MonkeyPatch, checks: int
+) -> None:
+    watcher.lend.side_effect = OnleiheAPIError("timeout")
+    loan = SimpleNamespace(product_id="book", lend_id="loan")
+    watcher.get_my_media_items.side_effect = [OnleiheAPIError("temporary")] + [
+        [] for _ in range(checks - 2)
+    ] + [[loan]]
+    media = watched_media(product_id="book", available=True)
+    cli.fetch_all_watched_media.side_effect = [
+        cli.WatchPollResult([], successful_sources={"test"}),
+        cli.WatchPollResult([media]),
+        *[cli.WatchPollResult([])] * 3,
+        KeyboardInterrupt,
+    ]
+    notify = Mock(return_value=True)
+    monkeypatch.setattr(cli, "notify", notify)
+    with pytest.raises(KeyboardInterrupt):
+        cli.run_loop(oidc_config, SimpleNamespace(test_notification=False, once=False))
+    watcher.lend.assert_called_once_with("book")
+    watcher.reserve.assert_not_called()
+    assert watcher.get_my_media_items.call_count == checks
+    notify.assert_called_once()
+    assert "confirmed" in notify.call_args.args[4]
+
+
+def test_uncertain_fallback_reservation_gets_one_check(
+    watcher: Mock, oidc_config: AppConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    watcher.lend.side_effect = OnleiheAPIError(
+        "gone", status_code=409, payload={"messageId": "no-available-licences"}
+    )
+    watcher.reserve.side_effect = OnleiheAPIError("timeout")
+    watcher.get_my_media_items.return_value = []
+    notify = Mock(return_value=True)
+    monkeypatch.setattr(cli, "notify", notify)
+    pending = cli.PendingAction(watched_media(product_id="book", available=True))
+    assert cli.process_watch_action(
+        pending, watcher, oidc_config, None, None, set(), set(), listed=True
+    )
+    watcher.lend.assert_called_once_with("book")
+    watcher.reserve.assert_called_once_with("book")
+    watcher.get_my_media_items.assert_called_once()
+    assert pending.action == "reserve"
+    assert "check manually" in notify.call_args.args[4]
+
+
+@pytest.mark.parametrize("maintenance", [True, False])
+def test_interrupted_account_check_preserves_budget(
+    watcher: Mock, oidc_config: AppConfig, monkeypatch: pytest.MonkeyPatch, maintenance: bool
+) -> None:
+    watcher.lend.side_effect = OnleiheAPIError("timeout")
+    if maintenance:
+        watcher.maintenance_active.side_effect = [False, False, True]
+        failure = OnleiheAPIError("maintenance")
+    else:
+        failure = OnleiheAuthError("expired")
+    watcher.get_my_media_items.side_effect = [[], failure, [], []]
+    notify = Mock(return_value=True)
+    monkeypatch.setattr(cli, "notify", notify)
+    pending = cli.PendingAction(watched_media(product_id="book", available=True))
+    args = (pending, watcher, oidc_config, None, None, set(), set())
+    assert not cli.process_watch_action(*args, listed=True)
+    with pytest.raises(cli.MaintenanceDetectedError if maintenance else OnleiheAuthError):
+        cli.process_watch_action(*args, listed=True)
+    assert pending.checks == 1
+    assert not cli.process_watch_action(*args, listed=True)
+    notify.assert_not_called()
+    assert cli.process_watch_action(*args, listed=True)
+    notify.assert_called_once()
+    watcher.lend.assert_called_once()

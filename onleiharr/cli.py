@@ -14,6 +14,7 @@ import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable
+from typing import Literal
 from urllib.parse import parse_qs, urlparse
 
 import apprise
@@ -60,6 +61,7 @@ from onleiharr.wizard import run_first_start_wizard
 
 logger = logging.getLogger(__name__)
 
+MAX_LOAN_CHECKS = 3
 DRM_ACK_TOKEN = "I_UNDERSTAND"
 # Catalogue titles sometimes use a spacing accent for an apostrophe, as in c´t.
 KEYWORD_APOSTROPHES = str.maketrans(dict.fromkeys("´`’‘ʼ′", "'"))
@@ -1112,13 +1114,13 @@ def run_download_command(config: AppConfig, target: str) -> int:
 
 
 def maybe_lend_or_reserve(
-    media: WatchedMedia,
+    pending: PendingAction,
     client: OnleiheClient,
-    config: AppConfig,
     gourou_client: GourouClient | None,
     rented_media_ids: set[str],
     downloaded_media_ids: set[str],
 ) -> tuple[str, Path | None]:
+    media = pending.media
     if not media.keyword_matched:
         return ("available" if media.available else availability_text(media)), None
     if media.product_id in rented_media_ids:
@@ -1127,6 +1129,7 @@ def maybe_lend_or_reserve(
     if media.available:
         logger.info("%s is available, attempting auto lend", media.title)
         try:
+            pending.action = "lend"
             lend_result = client.lend(media.product_id)
         except OnleiheAPIError as exc:
             if isinstance(exc, OnleiheAuthError) or exc.after_lend:
@@ -1141,6 +1144,7 @@ def maybe_lend_or_reserve(
                 "Auto lend failed for '%s' because it no longer appears lendable; attempting reservation.",
                 media.title,
             )
+            pending.action = "reserve"
             client.reserve(media.product_id)
             rented_media_ids.add(media.product_id)
             return "auto reserved after lend failed", None
@@ -1164,6 +1168,7 @@ def maybe_lend_or_reserve(
             logger.info("Skipping download for audio media '%s'.", media.title)
         return "auto lent :)", download_path
 
+    pending.action = "reserve"
     logger.info("%s is unavailable, attempting to reserve", media.title)
     client.reserve(media.product_id)
     rented_media_ids.add(media.product_id)
@@ -1175,6 +1180,8 @@ class PendingAction:
     media: WatchedMedia
     failures: int = 0
     retry_at: float | None = None
+    action: Literal["lend", "reserve"] | None = None
+    checks: int = 0
     reconcile: bool = False
     message: str | None = None
     download_path: Path | None = None
@@ -1211,7 +1218,7 @@ def process_watch_action(
     if not pending.reconcile and (first_attempt or retry_due):
         try:
             pending.message, pending.download_path = maybe_lend_or_reserve(
-                media, client, config, gourou_client, rented_ids, downloaded_ids
+                pending, client, gourou_client, rented_ids, downloaded_ids
             )
             pending.retry_at = None
         except OnleiheAuthError as exc:
@@ -1236,7 +1243,8 @@ def process_watch_action(
             pending.message = "auto lend/reserve interrupted - please check manually"
 
     if pending.reconcile:
-        # Never replay a POST when its result is unknown, even across reauthentication.
+        # A failed check must never put the original POST back on the retry path.
+        pending.retry_at = None
         try:
             item = _find_my_media_item(client, media.product_id)
         except OnleiheAuthError:
@@ -1249,13 +1257,15 @@ def process_watch_action(
         except Exception as exc:
             logger.error("Unexpected account check failure (%s).", type(exc).__name__)
             item = None
+        pending.checks += 1
         if item is not None and item.lend_id:
             rented_ids.add(media.product_id)
             pending.message = "lending confirmed in My Media"
+        elif pending.action == "lend" and pending.checks < MAX_LOAN_CHECKS:
+            return False
         else:
             pending.message = "auto lend/reserve outcome unknown - please check manually"
         pending.reconcile = False
-        pending.retry_at = None
 
     if pending.message is not None:
         if not notify(apobj, config.notification, "new_media", media, pending.message, pending.download_path):
