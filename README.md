@@ -264,6 +264,8 @@ Add `unmatched_media` to `[notification].events` to receive availability notices
 
 Set `notify_unmatched = false` in any `[[watch_categories]]` table to exclude that watch from these extra notices. The default is `true`, which only takes effect when the event is enabled globally. Overlapping watches produce one notice per product. A product watch or keyword match takes priority, even when `new_media` is disabled. A later keyword match can still trigger the usual account action.
 
+Local automatic action diagnostics include the title, action and attempt number. When available, they include the HTTP status and a technical message ID or the transport error type. Forwarded diagnostics mask titles and message IDs.
+
 The watcher forwards logs at or above the configured threshold. From most to least severe, use `CRITICAL` for fatal errors including failed authentication after recovery, `ERROR` for failed operations, `WARNING` for maintenance and recovery attempts, `INFO` for progress, or `DEBUG` for individual polls. `OFF` disables log forwarding. Verbose levels can report activity even with `events = []`. The console uses its own `--log-level`.
 
 Set `attach_downloads = false` under `[notification]` to withhold downloaded files from all targets. File attachments are enabled by default. Covers, titles and links may still be sent. Local downloads continue as usual.

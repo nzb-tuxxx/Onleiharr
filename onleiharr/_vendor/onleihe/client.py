@@ -950,6 +950,7 @@ class OnleiheClient:
                     error = OnleiheAPIError(
                         f"Onleihe API request failed: {method} {safe_url}: {type(exc).__name__}"
                     )
+                    error.transport_error = type(exc).__name__
                     error.before_submission = isinstance(
                         exc, (httpx2.ConnectError, httpx2.ConnectTimeout, httpx2.PoolTimeout)
                     )

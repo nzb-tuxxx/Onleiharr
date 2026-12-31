@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -1198,6 +1199,37 @@ class PendingAction:
             self.message = "auto lend/reserve failed - will retry"
 
 
+def _log_action_error(
+    pending: PendingAction, exc: Exception, limit: int, *, checking: bool = False
+) -> None:
+    # Exceptions and response bodies can contain secrets. Only log controlled details.
+    operation = "My Media check" if checking else "attempt"
+    number = pending.checks + 1 if checking else pending.failures + 1
+    context = (pending.action, pending.media.title, operation, number, limit)
+    if isinstance(exc, OnleiheAPIError):
+        if exc.status_code is not None:
+            logger.error(
+                "Auto %s for '%s' (%s %d/%d) failed (HTTP %d, messageId %s).",
+                *context, exc.status_code, exc.message_id or "unavailable",
+            )
+        else:
+            logger.error(
+                "Auto %s for '%s' (%s %d/%d) failed (%s).",
+                *context, exc.transport_error or type(exc).__name__,
+            )
+        return
+
+    # Include frame locations only, without source lines, locals or exception text.
+    frames = traceback.extract_tb(exc.__traceback__, limit=-5)
+    locations = " -> ".join(
+        f"{Path(frame.filename).name}:{frame.lineno} in {frame.name}" for frame in frames
+    )
+    logger.error(
+        "Unexpected auto %s failure for '%s' (%s %d/%d, %s). Frames: %s",
+        *context, type(exc).__name__, locations,
+    )
+
+
 def process_watch_action(
     pending: PendingAction,
     client: OnleiheClient,
@@ -1216,6 +1248,7 @@ def process_watch_action(
     retry_due = listed and pending.retry_at is not None and time.monotonic() >= pending.retry_at
     first_attempt = pending.retry_at is None and pending.message is None
     if not pending.reconcile and (first_attempt or retry_due):
+        limit = getattr(config.general, "max_action_attempts", DEFAULT_MAX_ACTION_ATTEMPTS)
         try:
             pending.message, pending.download_path = maybe_lend_or_reserve(
                 pending, client, gourou_client, rented_ids, downloaded_ids
@@ -1232,38 +1265,52 @@ def process_watch_action(
             pending.reconcile = uncertain_action(exc)
             if is_maintenance_active(client):
                 raise MaintenanceDetectedError("Watcher action interrupted") from exc
-            logger.error("Auto lend/reserve failed (HTTP %s).", exc.status_code)
+            _log_action_error(pending, exc, limit)
             if not pending.reconcile:
-                pending.rejected(
-                    getattr(config.general, "max_action_attempts", DEFAULT_MAX_ACTION_ATTEMPTS)
-                )
+                pending.rejected(limit)
         except Exception as exc:
-            logger.error("Unexpected watcher action failure (%s).", type(exc).__name__)
+            _log_action_error(pending, exc, limit)
             pending.retry_at = None
             pending.message = "auto lend/reserve interrupted - please check manually"
 
     if pending.reconcile:
         # A failed check must never put the original POST back on the retry path.
         pending.retry_at = None
+        max_checks = MAX_LOAN_CHECKS if pending.action == "lend" else 1
+        if pending.checks == 0:
+            logger.warning(
+                "Auto %s outcome uncertain for '%s'. Checking My Media.",
+                pending.action, media.title,
+            )
+        else:
+            logger.debug(
+                "Checking My Media for '%s' (%d/%d).",
+                media.title, pending.checks + 1, max_checks,
+            )
         try:
             item = _find_my_media_item(client, media.product_id)
         except OnleiheAuthError:
             raise
-        except OnleiheAPIError:
-            if is_maintenance_active(client):
-                raise MaintenanceDetectedError("Account check interrupted") from None
-            logger.error("Could not verify the account action.")
-            item = None
         except Exception as exc:
-            logger.error("Unexpected account check failure (%s).", type(exc).__name__)
+            if isinstance(exc, OnleiheAPIError) and is_maintenance_active(client):
+                raise MaintenanceDetectedError("Account check interrupted") from None
+            _log_action_error(pending, exc, max_checks, checking=True)
             item = None
         pending.checks += 1
         if item is not None and item.lend_id:
             rented_ids.add(media.product_id)
             pending.message = "lending confirmed in My Media"
-        elif pending.action == "lend" and pending.checks < MAX_LOAN_CHECKS:
+            logger.info(
+                "Lending confirmed for '%s' after %d My Media check(s).",
+                media.title, pending.checks,
+            )
+        elif pending.checks < max_checks:
             return False
         else:
+            logger.error(
+                "Auto %s outcome still unknown for '%s' after %d My Media check(s). Check manually.",
+                pending.action, media.title, pending.checks,
+            )
             pending.message = "auto lend/reserve outcome unknown - please check manually"
         pending.reconcile = False
 

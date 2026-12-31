@@ -2271,7 +2271,8 @@ def test_retry_success_preserves_download_on_delivery_failure(
     ["refresh", "refresh_401", "connect", "connect_timeout", "pool", "read", "write", "server"],
 )
 def test_retry_depends_on_submission(
-    available: bool, failure: str, oidc_config: AppConfig, monkeypatch: pytest.MonkeyPatch
+    available: bool, failure: str, oidc_config: AppConfig, monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     requests: list[str] = []
     errors = {
@@ -2308,6 +2309,10 @@ def test_retry_depends_on_submission(
         args = (pending, client, oidc_config, None, None, set(), set())
         settled = cli.process_watch_action(*args, listed=True)
         assert len(requests) == (2 if failure == "refresh_401" else 1)
+        if failure in errors:
+            assert errors[failure].__name__ in caplog.text
+            assert "HTTP None" not in caplog.text
+            assert "transport error" not in caplog.text
         if failure in {"read", "write", "server"}:
             checks = 3 if available else 1
             for _ in range(checks - 1):
@@ -2645,3 +2650,53 @@ def test_interrupted_account_check_preserves_budget(
     assert cli.process_watch_action(*args, listed=True)
     notify.assert_called_once()
     watcher.lend.assert_called_once()
+
+
+def test_rejection_diagnostics_are_redacted_for_apprise(
+    watcher: Mock, oidc_config: AppConfig, monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    watcher.lend.side_effect = OnleiheAPIError(
+        "private server text", status_code=409,
+        payload={"messageId": "limit-reached", "token": "private token"},
+    )
+    target = Mock()
+    monkeypatch.setattr(cli, "notify", Mock(return_value=True))
+    pending = cli.PendingAction(watched_media(product_id="book", available=True))
+    with cli.forward_logs(target, "ERROR"):
+        assert not cli.process_watch_action(
+            pending, watcher, oidc_config, None, None, set(), set(), listed=True
+        )
+    assert "Auto lend for 'Test Book' (attempt 1/3)" in caplog.text
+    assert "HTTP 409, messageId limit-reached" in caplog.text
+    assert "private" not in caplog.text
+    assert "Traceback" not in caplog.text
+    target.notify.assert_called_once()
+    body = target.notify.call_args.kwargs["body"]
+    assert "409" in body and "1/3" in body
+    assert all(value not in body for value in ("Test Book", "limit-reached", "private"))
+
+
+@pytest.mark.parametrize("checking", [False, True])
+def test_unexpected_failure_logs_only_safe_frame_locations(
+    watcher: Mock, oidc_config: AppConfig, monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture, checking: bool,
+) -> None:
+    def fail_with_secret(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("https://example.org/private?token=secret")
+
+    if checking:
+        watcher.reserve.side_effect = OnleiheAPIError("private")
+        watcher.get_my_media_items.side_effect = fail_with_secret
+    else:
+        watcher.reserve.side_effect = fail_with_secret
+    monkeypatch.setattr(cli, "notify", Mock(return_value=True))
+    pending = cli.PendingAction(watched_media(product_id="book", available=False))
+    assert cli.process_watch_action(
+        pending, watcher, oidc_config, None, None, set(), set(), listed=True
+    )
+    assert "reserve" in caplog.text and "Test Book" in caplog.text
+    assert "RuntimeError" in caplog.text and "fail_with_secret" in caplog.text
+    assert "private" not in caplog.text and "token=secret" not in caplog.text
+    assert "HTTP None" not in caplog.text
+    assert ("My Media check 1/1" if checking else "attempt 1/3") in caplog.text

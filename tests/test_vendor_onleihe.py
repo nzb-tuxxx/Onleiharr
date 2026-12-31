@@ -532,3 +532,8 @@ def test_unfinished_lending_job_is_unconfirmed(monkeypatch: pytest.MonkeyPatch) 
         monkeypatch.setattr(client, "wait_for_job", lambda *args, **kwargs: job)
         monkeypatch.setattr(client, "get_my_media_items", lambda: [])
         assert client.lend("book")["lend_unconfirmed"] is True
+
+
+@pytest.mark.parametrize("value", ["limit\nprivate", "https://example.org", "x" * 65, 123, None])
+def test_unsafe_message_id_is_omitted(value: object) -> None:
+    assert OnleiheAPIError("failed", payload={"messageId": value}).message_id is None
