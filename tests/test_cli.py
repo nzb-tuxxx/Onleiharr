@@ -7,6 +7,7 @@ from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
+from uuid import uuid4
 
 import httpx2
 import onleiharr.cli as cli
@@ -19,6 +20,7 @@ from onleiharr._vendor.onleihe import (
     ProductDetails,
     SearchResultPage,
 )
+from onleiharr._vendor.onleihe.parsers import parse_media_item
 from onleiharr.notifications import format_message, send_notification
 from onleiharr.cli import (
     WatchedMedia,
@@ -2700,3 +2702,87 @@ def test_unexpected_failure_logs_only_safe_frame_locations(
     assert "private" not in caplog.text and "token=secret" not in caplog.text
     assert "HTTP None" not in caplog.text
     assert ("My Media check 1/1" if checking else "attempt 1/3") in caplog.text
+
+
+def stock_item(timestamp: object, title: str | None = None) -> MediaItem:
+    return parse_media_item(
+        {
+            "productId": uuid4().hex,
+            "product": {"title": title or uuid4().hex, "mediaType": "E_BOOK"},
+            "lastInStockDate": timestamp,
+            "status": {"availabilityInformation": {"isAvailable": True}},
+        }
+    )
+
+
+@pytest.mark.parametrize("matched", [False, True])
+def test_old_title_entering_slot_50_is_not_new(
+    watcher: Mock, oidc_config: AppConfig, monkeypatch: pytest.MonkeyPatch, matched: bool
+) -> None:
+    monkeypatch.setattr(cli, "fetch_all_watched_media", fetch_all_watched_media)
+    notify = Mock(return_value=True)
+    monkeypatch.setattr(cli, "notify", notify)
+    watcher.host = FakeClient.host
+    watcher.build_category_search_body.return_value = {}
+    watcher.lend.return_value = {}
+    keyword = uuid4().hex
+    oidc_config.general.watch_categories = [
+        WatchCategory(category_ids=[uuid4().hex], keywords=[keyword])
+    ]
+    oidc_config.notification.events = frozenset({"new_media"} if matched else {"unmatched_media"})
+    title = keyword if matched else None
+    newest = "2021-03-10T12:00:00Z"
+    older = "2021-02-01T12:00:00Z"
+    initial = [stock_item(newest)] + [stock_item(older) for _ in range(49)]
+    shifted = initial[:-1] + [stock_item(older, title)]
+    arrivals = [
+        stock_item("2021-03-12T12:00:00Z", title),
+        stock_item("2021-03-11T12:00:00Z", title),  # Indexed late.
+        stock_item("2021-03-10T13:00:00+01:00", title),  # Same instant as newest.
+    ]
+    watcher.search_media.side_effect = [
+        OnleiheAPIError("temporary"),
+        SearchResultPage(items=initial),
+        SearchResultPage(items=shifted),
+        *(SearchResultPage(items=[item]) for item in arrivals),
+        KeyboardInterrupt,
+    ]
+    with pytest.raises(KeyboardInterrupt):
+        cli.run_loop(oidc_config, SimpleNamespace(test_notification=False, once=False))
+    expected = [item.product_id for item in arrivals]
+    assert [call.args[3].product_id for call in notify.call_args_list] == expected
+    assert [call.args[0] for call in watcher.lend.call_args_list] == (expected if matched else [])
+    watcher.reserve.assert_not_called()
+
+
+@pytest.mark.parametrize("missing", [None, "invalid", "2021-03-01", 123])
+def test_stock_filter_respects_source_missing_dates_and_retries(
+    oidc_config: AppConfig, missing: object
+) -> None:
+    client = Mock(host=FakeClient.host)
+    client.build_category_search_body.return_value = {}
+    title = uuid4().hex
+    oidc_config.general.watch_categories = [
+        WatchCategory(category_ids=[uuid4().hex], keywords=[title]),
+        WatchCategory(category_ids=[uuid4().hex], keywords=[title], sort_field="publicationDate"),
+        WatchCategory(category_ids=[], thema_codes=[uuid4().hex], keywords=[title]),
+    ]
+    recent = stock_item("2021-03-10T12:00:00Z", title)
+    old = stock_item("2021-02-01T12:00:00Z", title)
+    unknown = stock_item(missing, title)
+    assert unknown.last_in_stock is None
+    client.search_media.return_value = SearchResultPage(items=[recent])
+    client.search_thema_categories.return_value = SearchResultPage(items=[old])
+    first = fetch_all_watched_media(client, oidc_config)
+    baselines = {}
+    cli.filter_category_backfill(first, baselines, set(), {})
+    assert len(baselines) == 2
+
+    client.search_media.return_value = SearchResultPage(items=[old, unknown])
+    client.search_thema_categories.return_value = SearchResultPage(items=[old])
+    poll = fetch_all_watched_media(client, oidc_config)
+    primed = set(first.successful_sources)
+    filtered = cli.filter_category_backfill(poll, baselines, primed, {})
+    assert filtered.media == poll.media[1:]
+    pending = {poll.media[0].product_id: cli.PendingAction(poll.media[0])}
+    assert cli.filter_category_backfill(poll, baselines, primed, pending).media == poll.media

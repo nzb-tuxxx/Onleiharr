@@ -64,6 +64,7 @@ Runtime Behaviors to Preserve
 - Bound automatic lending and reservation attempts per title with `general.max_action_attempts` (default 3). Retry rejections after 15 minutes and then hourly. Reconcile uncertain outcomes without resubmitting. Track the actual action in memory and check My Media up to three times for loans or once for reservations, including fallback reservations. Keep pending delivery separate and report first failure and final outcome through `new_media`.
 - Product watches auto-lend/reserve without keyword filtering.
 - Category watches auto-lend/reserve only after keyword match.
+- For stock-sorted categories, keep the newest valid stock timestamp from each watch's first successful page in memory before keyword filtering. Suppress older arrivals for both media events and new actions. Preserve pending retries and ID-based handling for ties, unknown dates and other sorts.
 - Apprise notifications are HTML-rich strings; keep formatting intact.
 - Missing notification targets must not crash the watcher; log skipped notifications instead.
 - My-media/lendings polling uses the v3 API, not HTML scraping.

@@ -12,7 +12,8 @@ import tempfile
 import time
 import traceback
 import unicodedata
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from datetime import datetime
 from pathlib import Path
 from typing import Iterable
 from typing import Literal
@@ -40,6 +41,7 @@ from onleiharr.auth import (
 from onleiharr.config import (
     AppConfig,
     ConfigError,
+    DEFAULT_CATEGORY_SORT_FIELD,
     DEFAULT_KEYWORD_MATCH_MODE,
     DEFAULT_MAX_ACTION_ATTEMPTS,
     KEYWORD_MATCH_CONTAINS,
@@ -85,6 +87,7 @@ class WatchedMedia:
     keyword_required: bool
     keyword_matched: bool
     cover_url: str | None = None
+    last_in_stock: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -93,6 +96,7 @@ class WatchPollResult:
     errors: int = 0
     successful_sources: frozenset[str] = field(default_factory=frozenset)
     unmatched: list[WatchedMedia] = field(default_factory=list)
+    newest_stock: dict[str, datetime] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -100,6 +104,7 @@ class CategoryWatchResult:
     media: list[WatchedMedia]
     total: int
     unmatched: list[WatchedMedia] = field(default_factory=list)
+    newest_stock: datetime | None = None
 
 
 class MaintenanceDetectedError(OnleiheAPIError):
@@ -517,6 +522,7 @@ def media_from_item(
         keyword_required=keyword_required,
         keyword_matched=keyword_matched,
         cover_url=item.cover_url,
+        last_in_stock=item.last_in_stock,
     )
 
 
@@ -701,7 +707,16 @@ def fetch_category_watch_media(
                 media.append(converted)
             else:
                 unmatched.append(converted)
-    return CategoryWatchResult(media=media, total=total, unmatched=unmatched)
+    # The first page sets the baseline even when none of its titles match.
+    newest_stock = None
+    if watch.sort_field == DEFAULT_CATEGORY_SORT_FIELD:
+        newest_stock = max(
+            (item.last_in_stock for item in result.items if item.last_in_stock is not None),
+            default=None,
+        )
+    return CategoryWatchResult(
+        media=media, total=total, unmatched=unmatched, newest_stock=newest_stock
+    )
 
 
 def merge_filters(filters: list[dict[str, object]]) -> list[dict[str, object]]:
@@ -751,6 +766,7 @@ def fetch_all_watched_media(
     unmatched: list[WatchedMedia] = []
     errors = 0
     successful_sources: set[str] = set()
+    newest_stock: dict[str, datetime] = {}
     for product_id in config.general.watch_product_ids:
         source = f"product:{product_id}"
         try:
@@ -801,6 +817,8 @@ def fetch_all_watched_media(
                     category_result.total,
                     watch,
                 )
+            if category_result.newest_stock is not None:
+                newest_stock[source] = category_result.newest_stock
             media.extend(category_result.media)
             unmatched.extend(category_result.unmatched)
         except OnleiheAuthError:
@@ -813,6 +831,7 @@ def fetch_all_watched_media(
         errors=errors,
         successful_sources=frozenset(successful_sources),
         unmatched=unmatched,
+        newest_stock=newest_stock,
     )
 
 
@@ -1588,6 +1607,32 @@ class UnmatchedNotifications:
                 del self.pending[product_id]
 
 
+def filter_category_backfill(
+    poll: WatchPollResult,
+    baselines: dict[str, datetime],
+    primed_sources: set[str],
+    pending_actions: dict[str, PendingAction],
+) -> WatchPollResult:
+    """Ignore older titles entering the first page without advancing the initial cutoff."""
+
+    def eligible(item: WatchedMedia) -> bool:
+        cutoff = baselines.get(item.source)
+        return (
+            cutoff is None
+            or item.last_in_stock is None
+            or item.last_in_stock >= cutoff
+            or item.product_id in pending_actions
+        )
+
+    media = [item for item in poll.media if eligible(item)]
+    unmatched = [item for item in poll.unmatched if eligible(item)]
+    for source, timestamp in poll.newest_stock.items():
+        if source not in primed_sources:
+            baselines[source] = timestamp
+            logger.debug("Initial stock timestamp for %s is %s.", source, timestamp)
+    return replace(poll, media=media, unmatched=unmatched)
+
+
 def _watch(config: AppConfig, args: argparse.Namespace, apobj: apprise.Apprise | None) -> None:
     gourou_client = build_gourou_client(config)
     client = create_onleihe_client(config)
@@ -1596,6 +1641,7 @@ def _watch(config: AppConfig, args: argparse.Namespace, apobj: apprise.Apprise |
     unmatched = UnmatchedNotifications()
     known_media_ids: set[str] = set()
     primed_sources: set[str] = set()
+    stock_baselines: dict[str, datetime] = {}
     rented_media_ids: set[str] = set()
     downloaded_media_ids: set[str] = set()
     first_run = True
@@ -1635,6 +1681,9 @@ def _watch(config: AppConfig, args: argparse.Namespace, apobj: apprise.Apprise |
                 failed_operation="Watch poll",
             ):
                 continue
+            poll_result = filter_category_backfill(
+                poll_result, stock_baselines, primed_sources, pending_actions
+            )
             current_media_list = poll_result.media
             current_media_by_id = {media.product_id: media for media in current_media_list}
             current_sources_by_id: dict[str, set[str]] = {}

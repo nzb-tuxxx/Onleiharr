@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any
 
 
@@ -111,6 +112,7 @@ class MediaItem:
     availability: JSON = field(default_factory=dict)
     user_actions: list[JSON] = field(default_factory=list)
     raw: JSON = field(default_factory=dict)
+    last_in_stock: datetime | None = None
 
 
 @dataclass(slots=True)
