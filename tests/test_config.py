@@ -568,3 +568,41 @@ def test_notify_unmatched_category_override(tmp_path: Path) -> None:
     assert not load_config(write_config(tmp_path, body), env={}).general.watch_categories[0].notify_unmatched
     with pytest.raises(ConfigError, match="notify_unmatched"):
         load_config(write_config(tmp_path, body.replace("false", '"false"')), env={})
+
+
+def test_http_category_is_parsed_locally(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    body = base_config().replace("https://", "http://").replace("?categories=", "?secret=x&categories=")
+    watch = load_config(write_config(tmp_path, body), env={}).general.watch_categories[0]
+    assert watch.category_ids == ["cat-1", "cat-2"]
+    assert "entry 1" in caplog.text and "HTTPS" in caplog.text
+    assert "secret=x" not in caplog.text
+
+
+@pytest.mark.parametrize("source", ["ids", "categories=%5B%22cat%22%5D", "categoryId=WT"])
+def test_supplemental_category_urls(tmp_path: Path, source: str) -> None:
+    prefix = "https://niedersachsen.onleihe.de/search?"
+    body = base_config().replace(
+        "categories=%5B%22cat-2%22%2C%22cat-1%22%5D", "language=ger"
+    )
+    if source != "ids":
+        body = body.replace('category_ids = ["cat-1"]', "")
+        body = body.replace("category_urls = [", f'category_urls = ["{prefix}{source}",')
+    body = body.replace("category_urls = [", f'category_urls = ["{prefix}sortField=publicationDate",')
+    watch = load_config(write_config(tmp_path, body), env={}).general.watch_categories[0]
+    assert watch.filters == [{"field": "language", "values": ["ger"]}]
+    assert watch.sort_field == "publicationDate"
+
+
+@pytest.mark.parametrize("url", [
+    "ftp://example.org/?categoryId=WT", "?categoryId=WT", "https:///search?language=ger",
+    "https://example.org/?unknown=1", "https://example.org/?categories=broken",
+])
+def test_bad_supplemental_url_names_watch(tmp_path: Path, url: str) -> None:
+    body = base_config() + f"""
+[[watch_categories]]
+category_ids = ["cat"]
+category_urls = ["{url}"]
+keywords = ["Japan"]
+"""
+    with pytest.raises(ConfigError, match="watch_categories entry 2:"):
+        load_config(write_config(tmp_path, body), env={})

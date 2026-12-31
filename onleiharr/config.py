@@ -440,42 +440,49 @@ def _load_watch_categories(raw_categories: Any) -> list[WatchCategory]:
     for index, raw in enumerate(raw_categories, start=1):
         if not isinstance(raw, dict):
             raise ConfigError(f"watch_categories entry {index} must be a table.")
-        category_ids = _string_list(raw.get("category_ids"))
-        category_urls = _string_list(raw.get("category_urls"))
-        merged_ids, thema_codes = resolve_watch_categories(category_urls, category_ids)
-        media_types = _string_list(raw.get("media_types"))
-        filters = _dict_list(raw.get("filters"))
-        configured_sort_field = _optional_str(raw.get("sort_field"))
-        sort_field = configured_sort_field or DEFAULT_CATEGORY_SORT_FIELD
-        for url in category_urls:
-            options = extract_category_options_from_url(url)
-            media_types.extend(options.media_types)
-            filters.extend(options.filters)
-            if options.sort_field and configured_sort_field is None:
-                sort_field = options.sort_field
-        if thema_codes and any(item.get("field") == "themaCategories.id" for item in filters):
-            raise ConfigError("Use categoryId= without additional Thema filters.")
-        notify_unmatched = raw.get("notify_unmatched", True)
-        if not isinstance(notify_unmatched, bool):
-            raise ConfigError(f"watch_categories entry {index} notify_unmatched must be a boolean.")
-        keywords = _string_list(raw.get("keywords"))
-        if not keywords:
-            raise ConfigError(f"watch_categories entry {index} needs at least one keyword.")
-        categories.append(
-            WatchCategory(
-                category_ids=merged_ids,
-                thema_codes=thema_codes,
-                category_urls=category_urls,
-                keywords=keywords,
-                notify_unmatched=notify_unmatched,
-                description=_optional_str(raw.get("description")),
-                media_types=_dedupe(media_types),
-                filters=_dedupe_filters(filters),
-                sort_field=sort_field,
-                sort_order="DESC",
-            )
-        )
+        try:
+            categories.append(_load_watch_category(raw, index))
+        except ConfigError as exc:
+            raise ConfigError(f"watch_categories entry {index}: {exc}") from exc
     return categories
+
+
+def _load_watch_category(raw: dict[str, Any], index: int) -> WatchCategory:
+    category_ids = _string_list(raw.get("category_ids"))
+    category_urls = _string_list(raw.get("category_urls"))
+    merged_ids, thema_codes = resolve_watch_categories(category_urls, category_ids)
+    media_types = _string_list(raw.get("media_types"))
+    filters = _dict_list(raw.get("filters"))
+    configured_sort_field = _optional_str(raw.get("sort_field"))
+    sort_field = configured_sort_field or DEFAULT_CATEGORY_SORT_FIELD
+    for url in category_urls:
+        if urlparse(url).scheme == "http":
+            logger.warning("watch_categories entry %d: category URL should use HTTPS.", index)
+        options = extract_category_options_from_url(url)
+        media_types.extend(options.media_types)
+        filters.extend(options.filters)
+        if options.sort_field and configured_sort_field is None:
+            sort_field = options.sort_field
+    if thema_codes and any(item.get("field") == "themaCategories.id" for item in filters):
+        raise ConfigError("Use categoryId= without additional Thema filters.")
+    notify_unmatched = raw.get("notify_unmatched", True)
+    if not isinstance(notify_unmatched, bool):
+        raise ConfigError("notify_unmatched must be a boolean.")
+    keywords = _string_list(raw.get("keywords"))
+    if not keywords:
+        raise ConfigError("Watch needs at least one keyword.")
+    return WatchCategory(
+        category_ids=merged_ids,
+        thema_codes=thema_codes,
+        category_urls=category_urls,
+        keywords=keywords,
+        notify_unmatched=notify_unmatched,
+        description=_optional_str(raw.get("description")),
+        media_types=_dedupe(media_types),
+        filters=_dedupe_filters(filters),
+        sort_field=sort_field,
+        sort_order="DESC",
+    )
 
 
 def _validate_config_shape(data: dict[str, Any]) -> None:
@@ -552,14 +559,15 @@ def resolve_watch_categories(
     """Validate a whole watch, including combinations across URLs."""
     ids = list(category_ids or [])
     codes: list[str] = []
+    has_thema_filter = False
     for url in urls:
         try:
             parsed = urlparse(url)
         except ValueError as exc:
             raise ConfigError("Invalid category URL.") from exc
         query = parse_qs(parsed.query, keep_blank_values=True)
-        if parsed.scheme != "https" or not parsed.hostname:
-            raise ConfigError("Use an HTTPS category URL.")
+        if parsed.scheme not in {"https", "http"} or not parsed.hostname:
+            raise ConfigError("Use an HTTP or HTTPS category URL with a host.")
         if "categoryId" in query:
             if "categories" in query or any(
                 FILTER_QUERY_ALIASES.get(key, key) == "themaCategories.id" for key in query
@@ -571,11 +579,16 @@ def resolve_watch_categories(
                     if not code.isascii() or not code.isalnum():
                         raise ConfigError("Invalid categoryId= code.")
                     codes.append(code)
+        elif "categories" in query:
+            ids.extend(extract_category_ids_from_url(url))
         else:
-            extracted = extract_category_ids_from_url(url)
-            if not extracted:
-                raise ConfigError("Each category URL needs categories= or categoryId=.")
-            ids.extend(extracted)
+            options = extract_category_options_from_url(url)
+            if not (options.media_types or options.filters or options.sort_field):
+                raise ConfigError("URL needs a category, supported filters or a sort field.")
+            if any(item["field"] == "themaCategories.id" for item in options.filters):
+                has_thema_filter = True
+    if codes and has_thema_filter:
+        raise ConfigError("Use categoryId= without additional Thema filters.")
     if ids and codes:
         raise ConfigError("Use separate watches for categoryId= and category_ids or categories=.")
     if not ids and not codes:
@@ -605,7 +618,7 @@ def extract_category_ids_from_url(url: str) -> list[str]:
 def extract_category_options_from_url(url: str) -> CategoryUrlOptions:
     query = parse_qs(urlparse(url).query)
     media_types = _split_query_values(query.get("mediaType", []))
-    sort_field = (query.get("sortField") or [None])[0]
+    sort_field = _optional_str((query.get("sortField") or [None])[0])
     filters = []
     for key, values in query.items():
         field = FILTER_QUERY_ALIASES.get(key, key)
