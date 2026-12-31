@@ -671,6 +671,9 @@ class OnleiheClient:
                         status_code=status_code,
                         payload=job.api_error,
                     )
+                # wait_for_job also returns the last status when its deadline expires.
+                if job.state in {"FAILED", "ERROR"} or (not job.completed and job.state != "DONE"):
+                    response["lend_unconfirmed"] = True
                 response["job"] = job.raw
                 response["licence_url"] = job.licence_url
                 response["acsm_url"] = job.acsm_url
@@ -683,6 +686,8 @@ class OnleiheClient:
                 items = self.get_my_media_items()
             for item in items:
                 if item.product_id == product_id or item.id == product_id:
+                    if item.lend_id:
+                        response.pop("lend_unconfirmed", None)
                     response["licence_url"] = item.licence_url
                     response["acsm_url"] = item.acsm_url
                     response["acs_drm_uri"] = item.acs_drm_uri

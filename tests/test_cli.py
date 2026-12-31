@@ -2355,3 +2355,65 @@ def test_thema_hierarchy_preserves_filters_and_keyword_matching(
         with pytest.raises(ValueError):
             client.search_thema_categories([], sort=[], post_filters=[])
         post.assert_called_once()
+
+
+def test_unconfirmed_job_checks_account_before_reporting(
+    watcher: Mock, oidc_config: AppConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    watcher.lend.return_value = {"lend_unconfirmed": True}
+    watcher.get_my_media_items.return_value = []
+    notify = Mock(return_value=True)
+    monkeypatch.setattr(cli, "notify", notify)
+    pending = cli.PendingAction(watched_media(product_id="book", available=True))
+    assert cli.process_watch_action(
+        pending, watcher, oidc_config, None, None, set(), set(), listed=True
+    )
+    watcher.get_my_media_items.assert_called_once()
+    watcher.reserve.assert_not_called()
+    assert "outcome unknown" in notify.call_args.args[4]
+
+
+def test_undelivered_notice_survives_another_rejection(
+    watcher: Mock, oidc_config: AppConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    watcher.reserve.side_effect = OnleiheAPIError("rejected", status_code=409)
+    monkeypatch.setattr(cli.time, "monotonic", Mock(side_effect=[0, 900, 900, 1000]))
+    notify = Mock(side_effect=[False, True])
+    monkeypatch.setattr(cli, "notify", notify)
+    pending = cli.PendingAction(watched_media(product_id="book", available=False))
+    args = (pending, watcher, oidc_config, None, None, set(), set())
+    for _ in range(3):
+        assert not cli.process_watch_action(*args, listed=True)
+    assert watcher.reserve.call_count == 2
+    assert notify.call_count == 2
+    assert notify.call_args_list[0] == notify.call_args_list[1]
+
+
+@pytest.mark.parametrize("interrupt", ["auth", "maintenance"])
+def test_retry_notice_survives_recovery(
+    watcher: Mock, oidc_config: AppConfig, monkeypatch: pytest.MonkeyPatch, interrupt: str
+) -> None:
+    rejected = OnleiheAPIError("limit", status_code=409)
+    interruption = OnleiheAuthError("expired") if interrupt == "auth" else rejected
+    watcher.reserve.side_effect = [rejected, interruption, rejected, {}]
+    if interrupt == "maintenance":
+        watcher.maintenance_active.side_effect = [False, True, False]
+    clock = Mock(return_value=0)
+    monkeypatch.setattr(cli.time, "monotonic", clock)
+    notify = Mock(side_effect=[False, True, True])
+    monkeypatch.setattr(cli, "notify", notify)
+    pending = cli.PendingAction(watched_media(product_id="book", available=False))
+    args = (pending, watcher, oidc_config, None, None, set(), set())
+    assert not cli.process_watch_action(*args, listed=True)
+    clock.return_value = 900
+    with pytest.raises(OnleiheAuthError if interrupt == "auth" else cli.MaintenanceDetectedError):
+        cli.process_watch_action(*args, listed=True)
+    assert pending.failures == 1
+    assert not cli.process_watch_action(*args, listed=True)
+    assert pending.failures == 2
+    assert notify.call_count == 2
+    assert notify.call_args_list[0] == notify.call_args_list[1]
+    clock.return_value = 4500
+    assert cli.process_watch_action(*args, listed=True)
+    assert "auto reserved" in notify.call_args.args[4]
+    assert watcher.reserve.call_count == 4

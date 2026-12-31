@@ -522,3 +522,13 @@ def test_read_failure_after_lend_is_distinct_from_rejection(monkeypatch: pytest.
         with pytest.raises(OnleiheAuthError) as caught:
             client.lend("book")
         assert caught.value.after_lend
+
+
+def test_unfinished_lending_job_is_unconfirmed(monkeypatch: pytest.MonkeyPatch) -> None:
+    with OnleiheClient(onleihe_id="oid", library_id="lid") as client:
+        client.session = SessionState(access_token="access", user_id="uid")
+        job = JobStatus(id="job", state="IN_PROGRESS", completed=False)
+        monkeypatch.setattr(client, "_post", lambda *args, **kwargs: {"id": "job", "state": job.state})
+        monkeypatch.setattr(client, "wait_for_job", lambda *args, **kwargs: job)
+        monkeypatch.setattr(client, "get_my_media_items", lambda: [])
+        assert client.lend("book")["lend_unconfirmed"] is True

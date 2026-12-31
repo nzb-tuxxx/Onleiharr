@@ -1132,6 +1132,8 @@ def maybe_lend_or_reserve(
             client.reserve(media.product_id)
             rented_media_ids.add(media.product_id)
             return "auto reserved after lend failed", None
+        if lend_result.get("lend_unconfirmed") is True:
+            raise OnleiheAPIError("Lending job did not confirm the loan")
         rented_media_ids.add(media.product_id)
         acsm_url = lend_result.get("acsm_url") or media.acsm_url
         download_path: Path | None = None
@@ -1190,15 +1192,16 @@ def process_watch_action(
 ) -> bool:
     """Return True once both the account action and delivery are settled."""
     media = pending.media
-    if pending.retry_at is not None and listed and time.monotonic() >= pending.retry_at:
-        # A newer result supersedes an undelivered retry notice.
-        pending.message = None
-        pending.retry_at = None
-    if pending.message is None and pending.retry_at is None and not pending.reconcile:
+    # Keep a pending notice and its deadline intact across auth and maintenance.
+    # Only a new result may supersede an undelivered message.
+    retry_due = listed and pending.retry_at is not None and time.monotonic() >= pending.retry_at
+    first_attempt = pending.retry_at is None and pending.message is None
+    if not pending.reconcile and (first_attempt or retry_due):
         try:
             pending.message, pending.download_path = maybe_lend_or_reserve(
                 media, client, config, gourou_client, rented_ids, downloaded_ids
             )
+            pending.retry_at = None
         except OnleiheAuthError as exc:
             pending.reconcile = exc.after_lend or media.product_id in rented_ids
             raise
@@ -1212,9 +1215,12 @@ def process_watch_action(
                 raise MaintenanceDetectedError("Watcher action interrupted") from exc
             logger.error("Auto lend/reserve failed (HTTP %s).", exc.status_code)
             if not pending.reconcile:
-                pending.rejected(getattr(config.general, "max_action_attempts", DEFAULT_MAX_ACTION_ATTEMPTS))
+                pending.rejected(
+                    getattr(config.general, "max_action_attempts", DEFAULT_MAX_ACTION_ATTEMPTS)
+                )
         except Exception as exc:
             logger.error("Unexpected watcher action failure (%s).", type(exc).__name__)
+            pending.retry_at = None
             pending.message = "auto lend/reserve interrupted - please check manually"
 
     if pending.reconcile:
@@ -1237,6 +1243,7 @@ def process_watch_action(
         else:
             pending.message = "auto lend/reserve outcome unknown - please check manually"
         pending.reconcile = False
+        pending.retry_at = None
 
     if pending.message is not None:
         if not notify(apobj, config.notification, "new_media", media, pending.message, pending.download_path):
