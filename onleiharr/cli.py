@@ -1133,6 +1133,40 @@ def run_download_command(config: AppConfig, target: str) -> int:
         return 0 if downloaded and returned else 1
 
 
+def _download_watch_loan(
+    media: WatchedMedia,
+    client: OnleiheClient,
+    gourou_client: GourouClient | None,
+    downloaded_ids: set[str],
+    acsm_url: str | None,
+    lend_id: str | None = None,
+) -> Path | None:
+    if media.media_type in {"E_AUDIO", "AUDIO"}:
+        logger.info("Skipping download for audio media '%s'.", media.title)
+        return None
+    if gourou_client is None or media.product_id in downloaded_ids:
+        return None
+    acsm_url = acsm_url or media.acsm_url
+    if not acsm_url and lend_id:
+        try:
+            acsm_url = client.get_player_licence(lend_id).get("acsm_url")
+        except OnleiheAuthError:
+            raise
+        except OnleiheAPIError as exc:
+            logger.error("Could not fetch licence for '%s' (HTTP %s).", media.title, exc.status_code)
+            return None
+    downloaded, path = download_acsm_with_gourou(
+        product_id=media.product_id,
+        title=media.title,
+        acsm_url=acsm_url,
+        client=client,
+        gourou_client=gourou_client,
+    )
+    if downloaded:
+        downloaded_ids.add(media.product_id)
+    return path
+
+
 def maybe_lend_or_reserve(
     pending: PendingAction,
     client: OnleiheClient,
@@ -1171,21 +1205,9 @@ def maybe_lend_or_reserve(
         if lend_result.get("lend_unconfirmed") is True:
             raise OnleiheAPIError("Lending job did not confirm the loan")
         rented_media_ids.add(media.product_id)
-        acsm_url = lend_result.get("acsm_url") or media.acsm_url
-        download_path: Path | None = None
-        if media.media_type not in {"E_AUDIO", "AUDIO"}:
-            if media.product_id not in downloaded_media_ids:
-                downloaded, download_path = download_acsm_with_gourou(
-                    product_id=media.product_id,
-                    title=media.title,
-                    acsm_url=acsm_url,
-                    client=client,
-                    gourou_client=gourou_client,
-                )
-                if downloaded:
-                    downloaded_media_ids.add(media.product_id)
-        else:
-            logger.info("Skipping download for audio media '%s'.", media.title)
+        download_path = _download_watch_loan(
+            media, client, gourou_client, downloaded_media_ids, lend_result.get("acsm_url")
+        )
         return "auto lent :)", download_path
 
     pending.action = "reserve"
@@ -1205,6 +1227,7 @@ class PendingAction:
     reconcile: bool = False
     message: str | None = None
     download_path: Path | None = None
+    confirmed_loan: MediaItem | None = None
 
     def rejected(self, limit: int) -> None:
         self.failures += 1
@@ -1319,6 +1342,8 @@ def process_watch_action(
         if item is not None and item.lend_id:
             rented_ids.add(media.product_id)
             pending.message = "lending confirmed in My Media"
+            if pending.action == "lend":
+                pending.confirmed_loan = item
             logger.info(
                 "Lending confirmed for '%s' after %d My Media check(s).",
                 media.title, pending.checks,
@@ -1332,6 +1357,14 @@ def process_watch_action(
             )
             pending.message = "auto lend/reserve outcome unknown - please check manually"
         pending.reconcile = False
+
+    # An interrupted download resumes here without another account check or POST.
+    if pending.confirmed_loan is not None:
+        loan = pending.confirmed_loan
+        pending.download_path = _download_watch_loan(
+            media, client, gourou_client, downloaded_ids, loan.acsm_url, loan.lend_id
+        )
+        pending.confirmed_loan = None
 
     if pending.message is not None:
         if not notify(apobj, config.notification, "new_media", media, pending.message, pending.download_path):

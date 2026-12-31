@@ -2230,7 +2230,7 @@ def test_uncertain_action_only_retries_delivery(
     item = watched_media(product_id="book", available=True)
     watcher.lend.side_effect = OnleiheAPIError("timeout")
     watcher.get_my_media_items.return_value = [
-        SimpleNamespace(product_id="book", lend_id="loan")
+        SimpleNamespace(product_id="book", lend_id="loan", acsm_url=None)
     ] if confirmed else []
     notify = Mock(side_effect=[False, True])
     monkeypatch.setattr(cli, "notify", notify)
@@ -2585,7 +2585,7 @@ def test_delayed_loan_confirmation_after_title_disappears(
     watcher: Mock, oidc_config: AppConfig, monkeypatch: pytest.MonkeyPatch, checks: int
 ) -> None:
     watcher.lend.side_effect = OnleiheAPIError("timeout")
-    loan = SimpleNamespace(product_id="book", lend_id="loan")
+    loan = SimpleNamespace(product_id="book", lend_id="loan", acsm_url=None)
     watcher.get_my_media_items.side_effect = [OnleiheAPIError("temporary")] + [
         [] for _ in range(checks - 2)
     ] + [[loan]]
@@ -2813,3 +2813,54 @@ def test_interrupted_submission_uses_latest_availability(
     watcher.reserve.assert_called_once_with(media.product_id)
     watcher.lend.assert_called_once_with(media.product_id)
     assert [call.args[3] for call in notify.call_args_list] == [available, available]
+
+
+@pytest.mark.parametrize("lookup", [False, True])
+def test_reconciled_loan_download_survives_delivery_retry(
+    watcher: Mock,
+    oidc_config: AppConfig,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    lookup: bool,
+) -> None:
+    media = replace(
+        watched_media(product_id=uuid4().hex, available=True),
+        title=uuid4().hex,
+        media_type="E_BOOK",
+    )
+    url = f"https://example.invalid/{uuid4().hex}"
+    loan = MediaItem(
+        id=media.product_id,
+        product_id=media.product_id,
+        title=media.title,
+        subtitle=None,
+        media_type=media.media_type,
+        lend_id=uuid4().hex,
+        acsm_url=None if lookup else url,
+    )
+    watcher.lend.side_effect = OnleiheAPIError("timeout")
+    watcher.get_my_media_items.side_effect = [[], [], [loan]]
+    path = tmp_path / f"{uuid4().hex}.epub"
+    download = Mock(return_value=(True, path))
+    notify = Mock(side_effect=[False, True])
+    monkeypatch.setattr(cli, "download_acsm_with_gourou", download)
+    monkeypatch.setattr(cli, "notify", notify)
+    rented: set[str] = set()
+    downloaded: set[str] = set()
+    args = (cli.PendingAction(media), watcher, oidc_config, None, Mock(), rented, downloaded)
+    assert not cli.process_watch_action(*args, listed=True)
+    assert not cli.process_watch_action(*args, listed=False)
+    if lookup:
+        watcher.get_player_licence.side_effect = [OnleiheAuthError("expired"), {"acsm_url": url}]
+        with pytest.raises(OnleiheAuthError):
+            cli.process_watch_action(*args, listed=False)
+        notify.assert_not_called()
+    assert not cli.process_watch_action(*args, listed=False)
+    assert rented == downloaded == {media.product_id}
+    assert cli.process_watch_action(*args, listed=False)
+    assert watcher.get_my_media_items.call_count == 3
+    assert watcher.get_player_licence.call_count == (2 if lookup else 0)
+    watcher.lend.assert_called_once_with(media.product_id)
+    download.assert_called_once()
+    assert download.call_args.kwargs["acsm_url"] == url
+    assert [call.args[5] for call in notify.call_args_list] == [path, path]
