@@ -20,7 +20,8 @@ except ModuleNotFoundError:  # pragma: no cover
 
 
 logger = getLogger(__name__)
-NOTIFICATION_EVENTS = frozenset({"new_media", "my_media_download"})
+DEFAULT_NOTIFICATION_EVENTS = frozenset({"new_media", "my_media_download"})
+NOTIFICATION_EVENTS = DEFAULT_NOTIFICATION_EVENTS | {"unmatched_media"}
 LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
 DEFAULT_MAX_ACTION_ATTEMPTS = 3
 DEFAULT_FILENAME = "onleiharr.toml"
@@ -55,6 +56,7 @@ class WatchCategory:
     sort_field: str = DEFAULT_CATEGORY_SORT_FIELD
     sort_order: str = "DESC"
     thema_codes: list[str] = field(default_factory=list)
+    notify_unmatched: bool = True
 
     @property
     def label(self) -> str:
@@ -66,7 +68,7 @@ class NotificationConfig:
     urls: list[str]
     apprise_config_path: Path | None
     test_notification: bool
-    events: frozenset[str] = NOTIFICATION_EVENTS
+    events: frozenset[str] = DEFAULT_NOTIFICATION_EVENTS
     log_level: str = "CRITICAL"
     attach_downloads: bool = True
 
@@ -149,6 +151,7 @@ WATCH_CATEGORY_KEYS = {
     "category_ids",
     "category_urls",
     "keywords",
+    "notify_unmatched",
     "media_types",
     "filters",
     "sort_field",
@@ -197,6 +200,7 @@ watch_product_ids = [
 
 [[watch_categories]]
 description = "Sachbuch & Ratgeber"
+# notify_unmatched = true
 category_ids = [
   "65afa17e40246d5939bdbb53",
   "65afa17e40246d5939bdbb54",
@@ -217,7 +221,7 @@ keywords = [
 #   "pover://{user_key}@{app_token}/?format=html&priority=-1",
 # ]
 # apprise_config_path = "apprise.yml"
-# Use [] to disable media notifications.
+# Use [] to disable media notifications. Add "unmatched_media" for other category titles.
 events = ["new_media", "my_media_download"]
 # OFF, CRITICAL, ERROR, WARNING, INFO, DEBUG
 log_level = "CRITICAL"
@@ -378,13 +382,13 @@ def _notification_events(
             if legacy is not None
             else gourou.get("lendings_notify", True)
         )
-        return NOTIFICATION_EVENTS if enabled else frozenset({"new_media"})
+        return DEFAULT_NOTIFICATION_EVENTS if enabled else frozenset({"new_media"})
     if not isinstance(events, list) or any(
         not isinstance(event, str) or event not in NOTIFICATION_EVENTS
         for event in events
     ):
         raise ConfigError(
-            "notification.events must be a list containing only new_media and my_media_download."
+            "notification.events must be a list containing only new_media, unmatched_media and my_media_download."
         )
     return frozenset(events)
 
@@ -451,6 +455,9 @@ def _load_watch_categories(raw_categories: Any) -> list[WatchCategory]:
                 sort_field = options.sort_field
         if thema_codes and any(item.get("field") == "themaCategories.id" for item in filters):
             raise ConfigError("Use categoryId= without additional Thema filters.")
+        notify_unmatched = raw.get("notify_unmatched", True)
+        if not isinstance(notify_unmatched, bool):
+            raise ConfigError(f"watch_categories entry {index} notify_unmatched must be a boolean.")
         keywords = _string_list(raw.get("keywords"))
         if not keywords:
             raise ConfigError(f"watch_categories entry {index} needs at least one keyword.")
@@ -460,6 +467,7 @@ def _load_watch_categories(raw_categories: Any) -> list[WatchCategory]:
                 thema_codes=thema_codes,
                 category_urls=category_urls,
                 keywords=keywords,
+                notify_unmatched=notify_unmatched,
                 description=_optional_str(raw.get("description")),
                 media_types=_dedupe(media_types),
                 filters=_dedupe_filters(filters),

@@ -89,12 +89,14 @@ class WatchPollResult:
     media: list[WatchedMedia]
     errors: int = 0
     successful_sources: frozenset[str] = field(default_factory=frozenset)
+    unmatched: list[WatchedMedia] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
 class CategoryWatchResult:
     media: list[WatchedMedia]
     total: int
+    unmatched: list[WatchedMedia] = field(default_factory=list)
 
 
 class MaintenanceDetectedError(OnleiheAPIError):
@@ -659,6 +661,7 @@ def fetch_category_watch_media(
     *,
     source: str | None = None,
     keyword_match_mode: str = DEFAULT_KEYWORD_MATCH_MODE,
+    include_unmatched: bool = False,
 ) -> CategoryWatchResult:
     sort = [{"field": watch.sort_field, "order": watch.sort_order}]
     post_filters: list[dict[str, object]] = []
@@ -676,22 +679,26 @@ def fetch_category_watch_media(
             body["postFilters"] = merge_filters(filters)
         result = client.search_media(raw_body=body, require_login=False)
     media: list[WatchedMedia] = []
+    unmatched: list[WatchedMedia] = []
     source = source or f"category:{watch.label}"
     total = len(result.items)
     for item in result.items:
         keyword_matched = matches_filter(item, watch.keywords, mode=keyword_match_mode)
-        if not keyword_matched:
+        if not keyword_matched and not (include_unmatched and watch.notify_unmatched):
             continue
         converted = media_from_item(
             item,
             host=client.host,
             source=source,
             keyword_required=True,
-            keyword_matched=True,
+            keyword_matched=keyword_matched,
         )
         if converted:
-            media.append(converted)
-    return CategoryWatchResult(media=media, total=total)
+            if keyword_matched:
+                media.append(converted)
+            else:
+                unmatched.append(converted)
+    return CategoryWatchResult(media=media, total=total, unmatched=unmatched)
 
 
 def merge_filters(filters: list[dict[str, object]]) -> list[dict[str, object]]:
@@ -738,6 +745,7 @@ def fetch_all_watched_media(
     log_summary: bool = False,
 ) -> WatchPollResult:
     media: list[WatchedMedia] = []
+    unmatched: list[WatchedMedia] = []
     errors = 0
     successful_sources: set[str] = set()
     for product_id in config.general.watch_product_ids:
@@ -768,6 +776,7 @@ def fetch_all_watched_media(
                 client,
                 watch,
                 source=source,
+                include_unmatched="unmatched_media" in config.notification.events,
                 keyword_match_mode=getattr(
                     config.general,
                     "keyword_match_mode",
@@ -790,6 +799,7 @@ def fetch_all_watched_media(
                     watch,
                 )
             media.extend(category_result.media)
+            unmatched.extend(category_result.unmatched)
         except OnleiheAuthError:
             raise
         except Exception as exc:
@@ -799,6 +809,7 @@ def fetch_all_watched_media(
         media=media,
         errors=errors,
         successful_sources=frozenset(successful_sources),
+        unmatched=unmatched,
     )
 
 
@@ -1486,11 +1497,46 @@ def notify_external_auth_required(apobj: apprise.Apprise | None, config: AppConf
     )
 
 
+@dataclass
+class UnmatchedNotifications:
+    """Track delivery independently so a later keyword match can still trigger a loan."""
+
+    seen: set[str] = field(default_factory=set)
+    pending: dict[str, WatchedMedia] = field(default_factory=dict)
+
+    def collect(self, poll: WatchPollResult, primed_sources: set[str]) -> None:
+        # An established watch takes precedence over one being primed this cycle.
+        for item in poll.unmatched:
+            if item.source in primed_sources and item.product_id not in self.seen:
+                self.pending[item.product_id] = item
+        self.seen.update(item.product_id for item in poll.unmatched)
+        # A match supersedes queued notices even if maintenance interrupts processing.
+        if self.pending:
+            for item in poll.media:
+                self.pending.pop(item.product_id, None)
+
+    def deliver(
+        self,
+        config: AppConfig,
+        apobj: apprise.Apprise | None,
+        known_media_ids: set[str],
+        pending_actions: dict[str, PendingAction],
+    ) -> None:
+        for product_id, media in list(self.pending.items()):
+            if product_id in known_media_ids or product_id in pending_actions:
+                del self.pending[product_id]
+            elif notify(
+                apobj, config.notification, "unmatched_media", media, availability_text(media), None
+            ):
+                del self.pending[product_id]
+
+
 def _watch(config: AppConfig, args: argparse.Namespace, apobj: apprise.Apprise | None) -> None:
     gourou_client = build_gourou_client(config)
     client = create_onleihe_client(config)
 
     pending_actions: dict[str, PendingAction] = {}
+    unmatched = UnmatchedNotifications()
     known_media_ids: set[str] = set()
     primed_sources: set[str] = set()
     rented_media_ids: set[str] = set()
@@ -1549,6 +1595,7 @@ def _watch(config: AppConfig, args: argparse.Namespace, apobj: apprise.Apprise |
                     new_media_ids.add(product_id)
                 elif sources & newly_primed_sources:
                     known_media_ids.add(product_id)
+            unmatched.collect(poll_result, primed_sources)
             primed_sources.update(newly_primed_sources)
 
             if first_run:
@@ -1629,6 +1676,8 @@ def _watch(config: AppConfig, args: argparse.Namespace, apobj: apprise.Apprise |
 
                 if restart_poll_after_auth_recovery:
                     continue
+
+            unmatched.deliver(config, apobj, known_media_ids, pending_actions)
 
             if lendings_enabled and lendings_next_check_ts is not None and time.monotonic() >= lendings_next_check_ts:
                 try:

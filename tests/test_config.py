@@ -136,6 +136,9 @@ download_permissions = "0600"
     [
         ("", {}, {"new_media", "my_media_download"}),
         ("events = []", {}, set()),
+        ('events = ["unmatched_media"]', {}, {"unmatched_media"}),
+        ("events = []", {"ONLEIHARR_NOTIFICATION_EVENTS": "unmatched_media"}, {"unmatched_media"}),
+        ("[gourou]\nlendings_notify = true", {}, {"new_media", "my_media_download"}),
         ('events = ["my_media_download"]', {}, {"my_media_download"}),
         ("", {"ONLEIHARR_NOTIFICATION_EVENTS": ""}, set()),
         (
@@ -556,3 +559,12 @@ def test_thema_watch_is_separate_from_tree_ids(tmp_path: Path) -> None:
     assert watch.thema_codes == ["U", "F"]
     assert watch.media_types == ["E_MAGAZINE"]
     assert watch.sort_field == "publicationDate"
+
+
+def test_notify_unmatched_category_override(tmp_path: Path) -> None:
+    path = write_config(tmp_path, base_config())
+    assert load_config(path, env={}).general.watch_categories[0].notify_unmatched
+    body = base_config().replace("[[watch_categories]]", "[[watch_categories]]\nnotify_unmatched = false")
+    assert not load_config(write_config(tmp_path, body), env={}).general.watch_categories[0].notify_unmatched
+    with pytest.raises(ConfigError, match="notify_unmatched"):
+        load_config(write_config(tmp_path, body.replace("false", '"false"')), env={})

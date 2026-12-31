@@ -512,6 +512,7 @@ def test_fetch_all_watched_media_uses_global_keyword_match_mode():
 
     watch = WatchCategory(category_ids=["cat-1", "cat-2"], keywords=["test"])
     config = SimpleNamespace(
+        notification=NotificationConfig([], None, False),
         general=SimpleNamespace(
             watch_product_ids=[],
             watch_categories=[watch],
@@ -2437,3 +2438,129 @@ def test_retry_notice_survives_recovery(
     assert cli.process_watch_action(*args, listed=True)
     assert "auto reserved" in notify.call_args.args[4]
     assert watcher.reserve.call_count == 4
+
+
+@pytest.mark.parametrize("enabled, allowed", [(False, True), (True, False), (True, True)])
+@pytest.mark.parametrize("thema", [False, True])
+def test_unmatched_category_filter(
+    oidc_config: AppConfig, enabled: bool, allowed: bool, thema: bool
+) -> None:
+    client = Mock(host=FakeClient.host)
+    page = FakeClient().search_media(raw_body={})
+    client.search_thema_categories.return_value = page
+    client.build_category_search_body.return_value = {}
+    client.search_media.return_value = page
+    oidc_config.general.watch_categories = [
+        WatchCategory(
+            category_ids=[] if thema else ["cat"],
+            thema_codes=["WT"] if thema else [],
+            keywords=["Python"],
+            notify_unmatched=allowed,
+        )
+    ]
+    oidc_config.notification.events = frozenset({"unmatched_media"} if enabled else set())
+    result = fetch_all_watched_media(client, oidc_config)
+    assert [m.product_id for m in result.media] == ["book-1", "audio-1"]
+    expected = ["book-2"] if enabled and allowed else []
+    assert [m.product_id for m in result.unmatched] == expected
+    assert all(not m.keyword_matched for m in result.unmatched)
+
+
+@pytest.mark.parametrize("available", [True, False])
+def test_unmatched_delivery_is_independent_of_actions(
+    watcher: Mock, oidc_config: AppConfig, monkeypatch: pytest.MonkeyPatch, available: bool
+) -> None:
+    oidc_config.notification.events = frozenset({"unmatched_media"})
+    target = Mock()
+    target.notify.side_effect = [False, True]
+    monkeypatch.setattr(cli, "build_apprise", lambda config: target)
+    download = Mock()
+    monkeypatch.setattr(cli, "download_acsm_with_gourou", download)
+    item = replace(
+        watched_media(product_id="book", available=available),
+        keyword_required=True, keyword_matched=False, media_type="E_BOOK",
+    )
+    old = replace(item, product_id="old", title="Old")
+    other = replace(item, source="other")
+    sources = frozenset({"test", "other"})
+    cli.fetch_all_watched_media.side_effect = [
+        cli.WatchPollResult([], successful_sources=sources, unmatched=[old]),
+        cli.WatchPollResult([], successful_sources=sources, unmatched=[old, item, other]),
+        cli.WatchPollResult([], successful_sources=sources),
+        cli.WatchPollResult([], successful_sources=sources, unmatched=[item]),
+        KeyboardInterrupt,
+    ]
+    with pytest.raises(KeyboardInterrupt):
+        cli.run_loop(oidc_config, SimpleNamespace(test_notification=False, once=False))
+    assert target.notify.call_count == 2
+    assert target.notify.call_args_list[0] == target.notify.call_args_list[1]
+    body = target.notify.call_args.kwargs["body"]
+    assert item.title in body and cli.availability_text(item) in body
+    watcher.lend.assert_not_called()
+    watcher.reserve.assert_not_called()
+    download.assert_not_called()
+
+
+@pytest.mark.parametrize("product", [False, True])
+@pytest.mark.parametrize("send_match", [False, True])
+def test_match_supersedes_unmatched_delivery(
+    watcher: Mock, oidc_config: AppConfig, monkeypatch: pytest.MonkeyPatch,
+    product: bool, send_match: bool,
+) -> None:
+    oidc_config.notification.events = frozenset(
+        {"unmatched_media", "new_media"} if send_match else {"unmatched_media"}
+    )
+    target = Mock()
+    monkeypatch.setattr(cli, "build_apprise", lambda config: target)
+    match = replace(watched_media(product_id="book", available=True), keyword_required=not product)
+    other = replace(match, source="other", keyword_required=True, keyword_matched=False)
+    sources = frozenset({"test", "other"})
+    watcher.lend.return_value = {}
+    cli.fetch_all_watched_media.side_effect = [
+        cli.WatchPollResult([], successful_sources=sources),
+        cli.WatchPollResult([match], successful_sources=sources, unmatched=[other]),
+        cli.WatchPollResult([], successful_sources=sources, unmatched=[other]),
+        KeyboardInterrupt,
+    ]
+    with pytest.raises(KeyboardInterrupt):
+        cli.run_loop(oidc_config, SimpleNamespace(test_notification=False, once=False))
+    watcher.lend.assert_called_once_with("book")
+    assert target.notify.call_count == int(send_match)
+    if send_match:
+        assert "auto lent" in target.notify.call_args.kwargs["body"]
+
+
+def test_unmatched_notice_does_not_block_later_keyword_match(
+    oidc_config: AppConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = Mock(host=FakeClient.host)
+    client.maintenance_active.return_value = False
+    client.build_category_search_body.return_value = {}
+    client.lend.return_value = {}
+    target = Mock()
+    monkeypatch.setattr(cli, "create_onleihe_client", lambda config: client)
+    monkeypatch.setattr(cli, "login", Mock())
+    monkeypatch.setattr(cli, "build_gourou_client", lambda config: None)
+    monkeypatch.setattr(cli, "build_apprise", lambda config: target)
+    monkeypatch.setattr(cli.time, "sleep", Mock())
+    oidc_config.external_auth.auto_login = False
+    oidc_config.notification.events = frozenset({"new_media", "unmatched_media"})
+    oidc_config.general.watch_categories = [WatchCategory(category_ids=["cat"], keywords=["Japan"])]
+    old = MediaItem("old", "old", "Old", None, "E_AUDIO")
+    item = MediaItem("id", "id", "Travel", None, "E_AUDIO", availability={"isAvailable": True})
+    client.search_media.side_effect = [
+        OnleiheAPIError("temporary"),
+        SearchResultPage(items=[old]),
+        SearchResultPage(items=[old, item]),
+        SearchResultPage(items=[replace(item, subtitle="Japan")]),
+        SearchResultPage(items=[item]),
+        KeyboardInterrupt,
+    ]
+    with pytest.raises(KeyboardInterrupt):
+        cli.run_loop(oidc_config, SimpleNamespace(test_notification=False, once=False))
+    client.lend.assert_called_once_with("id")
+    client.reserve.assert_not_called()
+    messages = [call.kwargs["body"] for call in target.notify.call_args_list]
+    assert len(messages) == 2
+    assert "Travel" in messages[0] and "available" in messages[0]
+    assert "Japan" in messages[1] and "auto lent" in messages[1]

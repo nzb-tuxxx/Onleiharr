@@ -129,6 +129,7 @@ def build_config_text(config: WizardConfig) -> str:
             [
                 "[[watch_categories]]",
                 f"description = {_toml_string(str(watch.get('description') or 'Category watch'))}",
+                "# notify_unmatched = true",
                 "category_urls = [",
             ]
         )
@@ -157,6 +158,7 @@ def build_config_text(config: WizardConfig) -> str:
     lines.extend(
         [
             "]",
+            '# Add "unmatched_media" for other category titles.',
             'events = ["new_media", "my_media_download"]',
             'log_level = "CRITICAL"',
             "# Attach downloaded media to notifications on supported targets.",

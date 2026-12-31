@@ -48,7 +48,7 @@ GitHub Actions and releases
 Configuration Expectations
 - `onleiharr.toml` must define:
   - [general]: poll_interval_secs, watch_product_ids (optional list), and keyword_match_mode (`contains` or `word_start`, optional).
-  - [[watch_categories]]: category_ids/category_urls plus keywords for each category watch.
+  - [[watch_categories]]: category_ids/category_urls plus keywords for each category watch, optional notify_unmatched (default true).
   - [notification]: optional urls or apprise_config_path, events (new_media and my_media_download by default), log_level (CRITICAL by default), test_notification.
   - [credentials]: host, auth_type, onleihe_name or onleihe_id, and library_name or library_id; UPA also needs username/password, while OpenID uses a persisted session_path.
 - Optional `[external_auth]` for Munich OpenID only. Defaults are `auto_login = false`, `headless = true`, `timeout_secs = 120.0`, and `max_login_attempts = 5`. For automated login, `ONLEIHARR_EXTERNAL_USERNAME` and `ONLEIHARR_EXTERNAL_PASSWORD` override the section's username and password individually. Never write these credentials from the wizard.
@@ -108,7 +108,8 @@ Watcher logging and notifications
 - `ERROR` for a failed operation while the watcher can continue or retry. Examples include one failed API request, download or automated login attempt. Use `logger.exception` only when a local traceback is useful and safe.
 - `CRITICAL` for terminal watcher failures or a condition that requires user intervention. Examples include an unusable OpenID session after recovery is exhausted, rejected UPA credentials, fatal startup errors and unexpected crashes. Let auth failures reach the recovery logic before catching broader API exceptions. Emit one terminal record in `run_loop`, preserve the failure exit status and include safe recovery instructions. A successful retry, normal exit or Ctrl+C never warrants a critical alert.
 - Keep watcher log templates literal. Pass variable data as separate %-arguments. Apprise keeps numeric arguments and masks other arguments. Never embed credentials, URLs with tokens, raw responses or exceptions in templates or custom notification bodies. Keep delivery diagnostics local to prevent recursion. Review and test new logger names before allowing forwarding.
-- Keep `notification.attach_downloads` enabled by default and commented out in generated configs. Disabling it suppresses downloaded files for both media events while preserving covers.
+- Keep `notification.attach_downloads` enabled by default and commented out in generated configs. Disabling it suppresses downloaded files for new_media and my_media_download while preserving covers.
+- `unmatched_media` is opt-in via notification.events. Respect each category’s notify_unmatched flag. Deduplicate by product, prefer product/keyword matches and keep unmatched notices independent of account actions, retries and downloads.
 - Route media through `notifications.notify`. A disabled event counts as handled. Preserve lending, retries, downloads and cache state independently of the event filter. Keep deprecated notification keys read-only for migration. Test enabled, suppressed, recovered and terminal paths with mocked Apprise.
 
 Testing Guidance

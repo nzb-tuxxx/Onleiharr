@@ -143,6 +143,7 @@ watch_product_ids = [
 
 [[watch_categories]]
 description = "Sachbuch & Ratgeber"
+# notify_unmatched = true
 category_ids = [
   "65afa17e40246d5939bdbb53",
   "65afa17e40246d5939bdbb54",
@@ -200,7 +201,7 @@ Behavior:
 - `watch_categories` combine `category_ids` and IDs extracted from `category_urls`, then search newest media first with a fixed page size of 50.
 - For Thema categories, use a separate `[[watch_categories]]` table with e.g. `category_urls = ["https://niedersachsen.onleihe.de/search?categoryId=U&mediaType=E_MAGAZINE"]` and your `keywords`. The search includes subcategories. Multiple codes (e.g. `categoryId=U,F`) are combined with OR. Each HTTPS URL must supply a category. Keep `categoryId=` separate from `categories=`, explicit `category_ids` and other Thema filters within a watch.
 - Category watches default to `sort_field = "licence.stockChangedTimestamp"` because it puts recent Onleihe licence-stock additions or changes first, including older publications newly added to the catalogue. Put it directly in the corresponding `[[watch_categories]]` table, alongside `category_urls` and `keywords`, as shown above. The alternative `sort_field = "publicationDate"` follows the title's bibliographic publication date. An explicit `sort_field` takes precedence over a `sortField` imported from a category URL. Category-watch sorting is always descending.
-- Category watches only act on media whose title, subtitle, or authors match their `keywords`. `keyword_match_mode = "word_start"` matches at the start of a field or after a separator (including spaces, `_`, `-`, and punctuation), so stems such as `finanz` still match `Finanzen` without matching the middle of unrelated words. Existing configs without this setting use the legacy `contains` mode.
+- Category watches automatically lend or reserve media only when their title, subtitle, or authors match the configured `keywords`. `keyword_match_mode = "word_start"` matches at the start of a field or after a separator (including spaces, `_`, `-`, and punctuation), so stems such as `finanz` still match `Finanzen` without matching the middle of unrelated words. Existing configs without this setting use the legacy `contains` mode.
 - Both keyword modes treat common apostrophe variants alike in titles, subtitles and author names. For example, `c't` matches `c´t` and `c’t` but not `ct`. Notifications retain the original spelling.
 - If `lendings_poll_interval_secs` is greater than `0`, the my-media poller downloads newly discovered lendings that were not primed at startup. Set it to `0` to disable this feature.
 - Notification targets are optional. Without Apprise URLs/config, Onleiharr logs notification skips and keeps watching/downloading.
@@ -251,22 +252,27 @@ log_level = "CRITICAL"
 
 | Use case | `events` | `log_level` |
 | --- | --- | --- |
-| Both media notifications and critical alerts (default) | `["new_media", "my_media_download"]` | `"CRITICAL"` |
+| Matched titles, My Media downloads and critical alerts (default) | `["new_media", "my_media_download"]` | `"CRITICAL"` |
+| Also report category titles without a keyword match | `["new_media", "unmatched_media", "my_media_download"]` | `"CRITICAL"` |
 | Include recoverable failures without media messages | `[]` | `"ERROR"` |
 | Only successful downloads from My Media | `["my_media_download"]` | `"OFF"` |
 | Newly watched items and critical alerts | `["new_media"]` | `"CRITICAL"` |
 
 `new_media` includes the result of automatic lending or reservation. `my_media_download` applies to subsequent downloads from the My Media poller. Both use HTML and attach files or covers when supported. Disabling an event leaves polling, lending, reservations and downloads active.
 
+Add `unmatched_media` to `[notification].events` to receive availability notices for other new titles in watched categories. Each notice can include a cover. These titles never trigger an automatic loan, reservation or download through that category. Each category still needs at least one keyword. The first successful poll of each watch sets the baseline silently.
+
+Set `notify_unmatched = false` in any `[[watch_categories]]` table to exclude that watch from these extra notices. The default is `true`, which only takes effect when the event is enabled globally. Overlapping watches produce one notice per product. A product watch or keyword match takes priority, even when `new_media` is disabled. A later keyword match can still trigger the usual account action.
+
 The watcher forwards logs at or above the configured threshold. From most to least severe, use `CRITICAL` for fatal errors including failed authentication after recovery, `ERROR` for failed operations, `WARNING` for maintenance and recovery attempts, `INFO` for progress, or `DEBUG` for individual polls. `OFF` disables log forwarding. Verbose levels can report activity even with `events = []`. The console uses its own `--log-level`.
 
-Set `attach_downloads = false` under `[notification]` to withhold downloaded files from all targets for both media events. File attachments are enabled by default. Covers, titles and links may still be sent. Local downloads continue as usual.
+Set `attach_downloads = false` under `[notification]` to withhold downloaded files from all targets. File attachments are enabled by default. Covers, titles and links may still be sent. Local downloads continue as usual.
 
 Forwarding starts after configuration and Apprise initialization for `watch` and `watch --once`. Manual commands stay local. Diagnostics omit tracebacks and mask nonnumeric arguments. Identical forwarded diagnostics are suppressed for 15 minutes within a run. Critical alerts bypass suppression. A service restart starts a new run.
 
 Use `onleiharr watch --test-notification --once` or set `test_notification = true` to send one test before login, regardless of filters or available media. The watcher then continues normally.
 
-`ONLEIHARR_NOTIFICATION_EVENTS` accepts a comma-separated list. An empty value disables both events. New environment settings override TOML. Legacy `gourou.lendings_notify` and `ONLEIHARR_GOUROU_LENDINGS_NOTIFY` select My Media notifications only when neither new event setting is present. Remove the unused `notification.email` and `ONLEIHARR_EMAIL` settings. They never configured a mail destination.
+`ONLEIHARR_NOTIFICATION_EVENTS` accepts a comma-separated list. An empty value disables all media events. New environment settings override TOML. Legacy `gourou.lendings_notify` and `ONLEIHARR_GOUROU_LENDINGS_NOTIFY` select My Media notifications only when neither new event setting is present. Remove the unused `notification.email` and `ONLEIHARR_EMAIL` settings. They never configured a mail destination.
 
 ## Systemd
 - Install user unit: `onleiharr --install-as-user-systemd`
@@ -352,7 +358,7 @@ in Actions and use a new version for code corrections.
 - First poll primes the in-memory cache without sending new-media notifications.
 - Later polls notify on new watched media.
 - Product watches are treated as explicit wanted media.
-- Category watches require keyword matches.
+- Category watches require keyword matches for automatic loans and reservations.
 - My-media polling uses the v3 API to find fulfilled loans with ACSM links.
 
 ## License

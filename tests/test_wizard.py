@@ -83,6 +83,10 @@ def test_build_config_text_writes_product_and_category_watches(tmp_path):
 
     config = load_config(path, env={})
 
+    assert "# notify_unmatched = true" in text
+    assert '"unmatched_media"' in text
+    assert config.general.watch_categories[0].notify_unmatched
+    assert "unmatched_media" not in config.notification.events
     assert '# bin_dir = "~/bin"' in text
     assert 'download_permissions = "0644"' in text
     assert config.general.watch_product_ids == ["product-1"]
