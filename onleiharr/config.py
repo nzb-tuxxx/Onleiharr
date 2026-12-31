@@ -62,6 +62,7 @@ class NotificationConfig:
     test_notification: bool
     events: frozenset[str] = NOTIFICATION_EVENTS
     log_level: str = "CRITICAL"
+    attach_downloads: bool = True
 
 
 @dataclass
@@ -111,7 +112,7 @@ class ConfigError(Exception):
 TOP_LEVEL_KEYS = {"general", "watch_categories", "notification", "credentials", "gourou", "external_auth"}
 SECTION_KEYS = {
     "general": {"poll_interval_secs", "watch_product_ids", "keyword_match_mode"},
-    "notification": {"urls", "apprise_config_path", "test_notification", "events", "log_level", "email"},
+    "notification": {"urls", "apprise_config_path", "test_notification", "events", "log_level", "attach_downloads", "email"},
     "credentials": {
         "username",
         "password",
@@ -212,6 +213,9 @@ keywords = [
 events = ["new_media", "my_media_download"]
 # OFF, CRITICAL, ERROR, WARNING, INFO, DEBUG
 log_level = "CRITICAL"
+# Attach downloaded media to notifications on supported targets.
+# Disable this when using public notification relays.
+# attach_downloads = true
 test_notification = false
 
 [gourou]
@@ -299,6 +303,16 @@ def load_config(path: Path, env: os._Environ[str] | None = None) -> AppConfig:
             "Invalid notification.log_level. Expected OFF, CRITICAL, ERROR, WARNING, INFO or DEBUG."
         )
 
+    attach_downloads = notification_section.get("attach_downloads", True)
+    override = environ.get("ONLEIHARR_NOTIFICATION_ATTACH_DOWNLOADS")
+    if override is not None:
+        value = override.strip().lower()
+        if value not in {"1", "true", "yes", "on", "0", "false", "no", "off"}:
+            raise ConfigError("ONLEIHARR_NOTIFICATION_ATTACH_DOWNLOADS must be a boolean.")
+        attach_downloads = _env_bool(value)
+    if not isinstance(attach_downloads, bool):
+        raise ConfigError("notification.attach_downloads must be a boolean.")
+
     test_notification_env = environ.get("ONLEIHARR_TEST_NOTIFICATION")
     test_notification = (
         _env_bool(test_notification_env)
@@ -323,6 +337,7 @@ def load_config(path: Path, env: os._Environ[str] | None = None) -> AppConfig:
             test_notification=test_notification,
             events=events,
             log_level=log_level,
+            attach_downloads=attach_downloads,
         ),
         credentials=credentials,
         gourou=gourou,

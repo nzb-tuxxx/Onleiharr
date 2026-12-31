@@ -97,7 +97,7 @@ def notify(
     return send_notification(
         apobj,
         format_message(media, message),
-        attachments=[download_path] if download_path else None,
+        attachments=[download_path] if download_path and settings.attach_downloads else None,
         image_urls=media_image_urls(media),
     )
 

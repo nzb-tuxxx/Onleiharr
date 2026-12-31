@@ -40,6 +40,8 @@ def test_build_config_text_loads_without_notifications_or_watches(tmp_path):
 
     config = load_config(path, env={})
 
+    assert "# attach_downloads = true" in path.read_text().splitlines()
+    assert config.notification.attach_downloads
     assert config.notification.urls == []
     assert config.notification.events == {"new_media", "my_media_download"}
     assert config.notification.log_level == "CRITICAL"

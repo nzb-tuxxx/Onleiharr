@@ -159,6 +159,9 @@ urls = [
 ]
 events = ["new_media", "my_media_download"]
 log_level = "CRITICAL"
+# Attach downloaded media to notifications on supported targets.
+# Disable this when using public notification relays.
+# attach_downloads = true
 test_notification = false
 
 [credentials]
@@ -214,7 +217,7 @@ Environment overrides:
 - `ONLEIHARR_GOUROU_DOWNLOAD_PERMISSIONS`, `ONLEIHARR_GOUROU_TIMEOUT`
 - `ONLEIHARR_GOUROU_REMOVE_DRM`, `ONLEIHARR_GOUROU_ACK_DRM`
 - `ONLEIHARR_GOUROU_LENDINGS_POLL_INTERVAL`
-- `ONLEIHARR_NOTIFICATION_EVENTS`, `ONLEIHARR_NOTIFICATION_LOG_LEVEL`
+- `ONLEIHARR_NOTIFICATION_EVENTS`, `ONLEIHARR_NOTIFICATION_LOG_LEVEL`, `ONLEIHARR_NOTIFICATION_ATTACH_DOWNLOADS`
 
 ## libgourou
 libgourou is optional. Onleiharr can notify and auto-lend/reserve without it, but downloads require `acsmdownloader`.
@@ -253,6 +256,8 @@ log_level = "CRITICAL"
 `new_media` includes the result of automatic lending or reservation. `my_media_download` applies to subsequent downloads from the My Media poller. Both use HTML and attach files or covers when supported. Disabling an event leaves polling, lending, reservations and downloads active.
 
 The watcher forwards logs at or above the configured threshold. From most to least severe, use `CRITICAL` for fatal errors including failed authentication after recovery, `ERROR` for failed operations, `WARNING` for maintenance and recovery attempts, `INFO` for progress, or `DEBUG` for individual polls. `OFF` disables log forwarding. Verbose levels can report activity even with `events = []`. The console uses its own `--log-level`.
+
+Set `attach_downloads = false` under `[notification]` to withhold downloaded files from all targets for both media events. File attachments are enabled by default. Covers, titles and links may still be sent. Local downloads continue as usual.
 
 Forwarding starts after configuration and Apprise initialization for `watch` and `watch --once`. Manual commands stay local. Diagnostics omit tracebacks and mask nonnumeric arguments. Identical forwarded diagnostics are suppressed for 15 minutes within a run. Critical alerts bypass suppression. A service restart starts a new run.
 

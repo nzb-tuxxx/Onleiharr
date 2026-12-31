@@ -498,3 +498,23 @@ def test_external_password_preserves_significant_spaces(tmp_path: Path) -> None:
         tmp_path, _open_id_config() + '\n[external_auth]\npassword = " test "\n'
     )
     assert load_config(path, env={}).external_auth.password == " test "
+
+
+def test_attach_downloads(tmp_path: Path) -> None:
+    path = tmp_path / "onleiharr.toml"
+    ensure_default_config(path)
+    assert "# attach_downloads = true" in path.read_text().splitlines()
+    assert load_config(write_config(tmp_path, base_config()), env={}).notification.attach_downloads
+    for value in ("true", "false", '"false"'):
+        body = base_config().replace("[notification]", f"[notification]\nattach_downloads = {value}")
+        write_config(tmp_path, body)
+        if value.startswith('"'):
+            with pytest.raises(ConfigError, match="attach_downloads"):
+                load_config(path, env={})
+            continue
+        assert load_config(path, env={}).notification.attach_downloads == (value == "true")
+        key = "ONLEIHARR_NOTIFICATION_ATTACH_DOWNLOADS"
+        assert not load_config(path, env={key: "off"}).notification.attach_downloads
+        assert load_config(path, env={key: "yes"}).notification.attach_downloads
+        with pytest.raises(ConfigError, match=key):
+            load_config(path, env={key: "maybe"})

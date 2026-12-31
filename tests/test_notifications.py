@@ -304,3 +304,19 @@ def test_oidc_alert_after_last_attempt(
     assert login.call_count == 2
     assert [call.kwargs["title"] for call in target.notify.call_args_list] == expected
     assert "private token" not in str(target.notify.call_args_list)
+
+
+@pytest.mark.parametrize("event", ["new_media", "my_media_download"])
+@pytest.mark.parametrize("attach", [True, False])
+def test_file_attachment_switch(
+    config: AppConfig, target: Mock, tmp_path: Path, event: str, attach: bool
+) -> None:
+    file = tmp_path / "book.epub"
+    file.touch()
+    server = Mock(attachment_support=True)
+    target.find.return_value = [server]
+    media = Mock(title="Book", authors=[], cover_url="https://example.org/cover")
+    config.notification.attach_downloads = attach
+    assert notifications.notify(target, config.notification, event, media, "ok", file)
+    assert server.notify.call_args.kwargs["attach"] == [str(file) if attach else media.cover_url]
+    assert file.exists()
