@@ -1745,7 +1745,11 @@ def _watch(config: AppConfig, args: argparse.Namespace, apobj: apprise.Apprise |
                     if product_id not in pending_actions:
                         pending_actions[product_id] = PendingAction(current_media_by_id[product_id])
                     pending = pending_actions[product_id]
-                    if product_id in new_media_ids and pending.retry_at is not None:
+                    if (
+                        product_id in new_media_ids
+                        and not pending.reconcile
+                        and (pending.message is None or pending.retry_at is not None)
+                    ):
                         pending.media = current_media_by_id[product_id]
                     media = pending.media
                     try:

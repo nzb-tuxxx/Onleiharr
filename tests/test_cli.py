@@ -2786,3 +2786,30 @@ def test_stock_filter_respects_source_missing_dates_and_retries(
     assert filtered.media == poll.media[1:]
     pending = {poll.media[0].product_id: cli.PendingAction(poll.media[0])}
     assert cli.filter_category_backfill(poll, baselines, primed, pending).media == poll.media
+
+
+@pytest.mark.parametrize("interrupt", ["auth", "maintenance"])
+def test_interrupted_submission_uses_latest_availability(
+    watcher: Mock, oidc_config: AppConfig, monkeypatch: pytest.MonkeyPatch, interrupt: str
+) -> None:
+    media = replace(watched_media(product_id=uuid4().hex, available=False), title=uuid4().hex)
+    available = replace(media, available=True)
+    if interrupt == "auth":
+        watcher.reserve.side_effect = OnleiheAuthError("expired")
+    else:
+        watcher.reserve.side_effect = cli.MaintenanceDetectedError("maintenance")
+    watcher.lend.return_value = {}
+    cli.fetch_all_watched_media.side_effect = [
+        cli.WatchPollResult([], successful_sources={media.source}),
+        cli.WatchPollResult([media]),
+        cli.WatchPollResult([available]),
+        cli.WatchPollResult([media]),
+        KeyboardInterrupt,
+    ]
+    notify = Mock(side_effect=[False, True])
+    monkeypatch.setattr(cli, "notify", notify)
+    with pytest.raises(KeyboardInterrupt):
+        cli.run_loop(oidc_config, SimpleNamespace(test_notification=False, once=False))
+    watcher.reserve.assert_called_once_with(media.product_id)
+    watcher.lend.assert_called_once_with(media.product_id)
+    assert [call.args[3] for call in notify.call_args_list] == [available, available]
