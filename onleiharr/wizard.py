@@ -111,6 +111,7 @@ def build_config_text(config: WizardConfig) -> str:
         "",
         "[general]",
         f"poll_interval_secs = {float(config.poll_interval_secs):.1f}",
+        "# max_action_attempts = 3",
         f"keyword_match_mode = {_toml_string(config.keyword_match_mode)}",
         "watch_product_ids = [",
     ]

@@ -8,6 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import httpx2
 import onleiharr.cli as cli
 import pytest
 from onleiharr._vendor.onleihe import (
@@ -1009,7 +1010,7 @@ def test_run_loop_retries_transient_media_handling_error(monkeypatch):
         nonlocal attempts
         attempts += 1
         if attempts == 1:
-            raise OnleiheAPIError("transient failure")
+            raise OnleiheAPIError("transient rejection", status_code=409)
         return "handled", None
 
     config = SimpleNamespace(
@@ -1032,7 +1033,7 @@ def test_run_loop_retries_transient_media_handling_error(monkeypatch):
     monkeypatch.setattr(
         cli,
         "time",
-        SimpleNamespace(monotonic=lambda: 0.0, sleep=lambda secs: None),
+        SimpleNamespace(monotonic=Mock(side_effect=[0, 900]), sleep=lambda secs: None),
     )
 
     with pytest.raises(EndTestLoop):
@@ -2172,3 +2173,156 @@ def test_automated_session_saved_once_and_reused(
     assert (
         cli.load_session(oidc_config.credentials.session_path).access_token == "renewed"
     )
+
+
+@pytest.mark.parametrize("available", [True, False])
+@pytest.mark.parametrize("limit", [1, 3])
+def test_watch_rejections_are_bounded(
+    watcher: Mock, oidc_config: AppConfig, monkeypatch: pytest.MonkeyPatch,
+    available: bool, limit: int,
+) -> None:
+    oidc_config.general.max_action_attempts = limit
+    media = watched_media(product_id="book", available=available)
+    action = watcher.lend if available else watcher.reserve
+    action.side_effect = OnleiheAPIError("private", status_code=409)
+    clock = Mock(return_value=0)
+    monkeypatch.setattr(cli.time, "monotonic", clock)
+    notify = Mock(return_value=True)
+    monkeypatch.setattr(cli, "notify", notify)
+    pending = cli.PendingAction(media)
+    for now, attempts in [(0, 1), (899, 1), (900, 2), (4499, 2), (4500, 3)]:
+        clock.return_value = now
+        done = cli.process_watch_action(
+            pending, watcher, oidc_config, None, None, set(), set(), listed=True
+        )
+        assert action.call_count == attempts
+        assert done == (attempts == limit)
+        if done:
+            break
+    assert notify.call_count == (1 if limit == 1 else 2)
+    assert "private" not in str(notify.call_args_list)
+    assert "check manually" in notify.call_args.args[4]
+
+
+@pytest.mark.parametrize("confirmed", [True, False])
+def test_uncertain_action_only_retries_delivery(
+    watcher: Mock, oidc_config: AppConfig, monkeypatch: pytest.MonkeyPatch, confirmed: bool
+) -> None:
+    item = watched_media(product_id="book", available=True)
+    watcher.lend.side_effect = OnleiheAPIError("timeout")
+    watcher.get_my_media_items.return_value = [
+        SimpleNamespace(product_id="book", lend_id="loan")
+    ] if confirmed else []
+    notify = Mock(side_effect=[False, True])
+    monkeypatch.setattr(cli, "notify", notify)
+    pending = cli.PendingAction(item)
+    args = (pending, watcher, oidc_config, None, None, set(), set())
+    assert not cli.process_watch_action(*args, listed=True)
+    assert cli.process_watch_action(*args, listed=False)
+    watcher.lend.assert_called_once()
+    watcher.get_my_media_items.assert_called_once()
+    assert notify.call_args_list[0] == notify.call_args_list[1]
+    assert ("confirmed" if confirmed else "check manually") in notify.call_args.args[4]
+
+
+def test_retry_success_preserves_download_on_delivery_failure(
+    watcher: Mock, oidc_config: AppConfig, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    path = tmp_path / "book.epub"
+    action = Mock(side_effect=[OnleiheAPIError("busy", status_code=409), ("lent", path)])
+    monkeypatch.setattr(cli, "maybe_lend_or_reserve", action)
+    monkeypatch.setattr(cli.time, "monotonic", Mock(side_effect=[0, 900]))
+    notify = Mock(side_effect=[True, False, True])
+    monkeypatch.setattr(cli, "notify", notify)
+    pending = cli.PendingAction(watched_media(product_id="book", available=True))
+    args = (pending, watcher, oidc_config, None, None, set(), set())
+    assert not cli.process_watch_action(*args, listed=True)
+    assert not cli.process_watch_action(*args, listed=True)
+    assert cli.process_watch_action(*args, listed=True)
+    assert action.call_count == 2
+    assert "will retry" in notify.call_args_list[0].args[4]
+    assert notify.call_args_list[1] == notify.call_args_list[2]
+    assert notify.call_args.args[4:] == ("lent", path)
+
+
+@pytest.mark.parametrize("available", [True, False])
+@pytest.mark.parametrize(
+    "failure",
+    ["refresh", "refresh_401", "connect", "connect_timeout", "pool", "read", "write", "server"],
+)
+def test_retry_depends_on_submission(
+    available: bool, failure: str, oidc_config: AppConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    requests: list[str] = []
+    errors = {
+        "connect": httpx2.ConnectError,
+        "connect_timeout": httpx2.ConnectTimeout,
+        "pool": httpx2.PoolTimeout,
+        "read": httpx2.ReadTimeout,
+        "write": httpx2.WriteTimeout,
+    }
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request.url.path)
+        if request.url.path.endswith("/refresh"):
+            if failure == "refresh":
+                raise httpx2.ReadTimeout("refresh timeout")
+            return httpx2.Response(503)
+        if failure == "refresh_401":
+            return httpx2.Response(401)
+        if failure in errors:
+            raise errors[failure]("transport error")
+        return httpx2.Response(503)
+
+    with httpx2.Client(transport=httpx2.MockTransport(handler)) as transport:
+        client = cli.OnleiheClient(onleihe_id="oid", library_id="lid", client=transport)
+        client.session = cli.SessionState(
+            access_token="dummy", refresh_token="dummy", user_id="uid",
+            expires_at=1 if failure == "refresh" else None,
+        )
+        check = Mock(return_value=[])
+        monkeypatch.setattr(client, "get_my_media_items", check)
+        monkeypatch.setattr(client, "maintenance_active", Mock(return_value=False))
+        monkeypatch.setattr(cli, "notify", Mock(return_value=True))
+        pending = cli.PendingAction(watched_media(product_id="book", available=available))
+        args = (pending, client, oidc_config, None, None, set(), set())
+        settled = cli.process_watch_action(*args, listed=True)
+        assert len(requests) == (2 if failure == "refresh_401" else 1)
+        if failure in {"read", "write", "server"}:
+            assert settled
+            check.assert_called_once()
+            assert pending.retry_at is None
+        else:
+            assert not settled
+            check.assert_not_called()
+            assert pending.retry_at is not None
+            client.session.expires_at = None
+            action = Mock(return_value={})
+            monkeypatch.setattr(client, "lend" if available else "reserve", action)
+            monkeypatch.setattr(cli.time, "monotonic", Mock(return_value=pending.retry_at))
+            assert cli.process_watch_action(*args, listed=True)
+            action.assert_called_once_with("book")
+
+
+def test_auth_recovery_after_accepted_lend_only_checks_account(
+    watcher: Mock, oidc_config: AppConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    media = watched_media(product_id="book", available=True)
+    expired = OnleiheAuthError("expired")
+    expired.after_lend = True
+    watcher.lend.side_effect = expired
+    watcher.get_my_media_items.return_value = []
+    cli.fetch_all_watched_media.side_effect = [
+        cli.WatchPollResult([], successful_sources={"test"}),
+        cli.WatchPollResult([media]),
+        cli.WatchPollResult([]),
+        KeyboardInterrupt,
+    ]
+    notify = Mock(return_value=True)
+    monkeypatch.setattr(cli, "notify", notify)
+    with pytest.raises(KeyboardInterrupt):
+        cli.run_loop(oidc_config, SimpleNamespace(test_notification=False, once=False))
+    watcher.lend.assert_called_once()
+    watcher.get_my_media_items.assert_called_once()
+    cli.external_login_automated.assert_called_once()
+    assert "check manually" in notify.call_args.args[4]

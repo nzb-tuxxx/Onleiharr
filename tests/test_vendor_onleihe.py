@@ -508,3 +508,17 @@ def test_category_element_cache_expires():
     client.build_category_search_body(["cat-a"])
 
     assert calls == [["cat-a"], ["cat-a"]]
+
+
+def test_read_failure_after_lend_is_distinct_from_rejection(monkeypatch: pytest.MonkeyPatch) -> None:
+    with OnleiheClient(onleihe_id="oid", library_id="lid") as client:
+        client.session = SessionState(access_token="access", user_id="uid")
+        monkeypatch.setattr(client, "_post", lambda *args, **kwargs: {})
+
+        def expired() -> None:
+            raise OnleiheAuthError("expired", status_code=401)
+
+        monkeypatch.setattr(client, "get_my_media_items", expired)
+        with pytest.raises(OnleiheAuthError) as caught:
+            client.lend("book")
+        assert caught.value.after_lend

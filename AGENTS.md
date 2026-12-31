@@ -61,6 +61,7 @@ Configuration Expectations
 Runtime Behaviors to Preserve
 - Main loop polls configured product/category watches, caches known product ids, sends notifications on new items.
 - The explicit watcher command is `onleiharr watch`; installed user systemd units must use it.
+- Bound automatic lending and reservation attempts per title with `general.max_action_attempts` (default 3). Retry rejections after 15 minutes and then hourly. Reconcile uncertain outcomes without repeating the action. Keep pending delivery separate and report first failure and final outcome through `new_media`.
 - Product watches auto-lend/reserve without keyword filtering.
 - Category watches auto-lend/reserve only after keyword match.
 - Apprise notifications are HTML-rich strings; keep formatting intact.

@@ -22,6 +22,7 @@ except ModuleNotFoundError:  # pragma: no cover
 logger = getLogger(__name__)
 NOTIFICATION_EVENTS = frozenset({"new_media", "my_media_download"})
 LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
+DEFAULT_MAX_ACTION_ATTEMPTS = 3
 DEFAULT_FILENAME = "onleiharr.toml"
 DEFAULT_CATEGORY_SORT_FIELD = "licence.stockChangedTimestamp"
 KEYWORD_MATCH_CONTAINS = "contains"
@@ -83,6 +84,7 @@ class GeneralConfig:
     watch_product_ids: list[str]
     watch_categories: list[WatchCategory]
     keyword_match_mode: str = DEFAULT_KEYWORD_MATCH_MODE
+    max_action_attempts: int = DEFAULT_MAX_ACTION_ATTEMPTS
 
 
 @dataclass
@@ -111,7 +113,7 @@ class ConfigError(Exception):
 
 TOP_LEVEL_KEYS = {"general", "watch_categories", "notification", "credentials", "gourou", "external_auth"}
 SECTION_KEYS = {
-    "general": {"poll_interval_secs", "watch_product_ids", "keyword_match_mode"},
+    "general": {"max_action_attempts", "poll_interval_secs", "watch_product_ids", "keyword_match_mode"},
     "notification": {"urls", "apprise_config_path", "test_notification", "events", "log_level", "attach_downloads", "email"},
     "credentials": {
         "username",
@@ -182,6 +184,7 @@ def _default_template() -> str:
 
 [general]
 poll_interval_secs = 300.0
+# max_action_attempts = 3
 keyword_match_mode = "word_start"
 watch_product_ids = [
   "69b3ed6bc56755bf97cb3b9a", # example: magazine/product series
@@ -257,6 +260,9 @@ def load_config(path: Path, env: os._Environ[str] | None = None) -> AppConfig:
         if poll_interval_env is not None
         else float(general_section.get("poll_interval_secs", 300.0))
     )
+    max_attempts = general_section.get("max_action_attempts", DEFAULT_MAX_ACTION_ATTEMPTS)
+    if type(max_attempts) is not int or max_attempts < 1:
+        raise ConfigError("general.max_action_attempts must be a positive integer.")
     keyword_match_mode = str(
         general_section.get("keyword_match_mode", DEFAULT_KEYWORD_MATCH_MODE)
     ).strip()
@@ -330,6 +336,7 @@ def load_config(path: Path, env: os._Environ[str] | None = None) -> AppConfig:
             watch_product_ids=watch_product_ids,
             watch_categories=watch_categories,
             keyword_match_mode=keyword_match_mode,
+            max_action_attempts=max_attempts,
         ),
         notification=NotificationConfig(
             urls=apprise_urls,

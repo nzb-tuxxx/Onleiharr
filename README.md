@@ -134,6 +134,7 @@ CLI/env precedence for config path: `-c/--config` > `ONLEIHARR_CONFIG` > OS defa
 ```toml
 [general]
 poll_interval_secs = 300.0
+# max_action_attempts = 3
 keyword_match_mode = "word_start"
 watch_product_ids = [
   "69b3ed6bc56755bf97cb3b9a", # product or magazine series
@@ -269,6 +270,12 @@ Use `onleiharr watch --test-notification --once` or set `test_notification = tru
 - Install user unit: `onleiharr --install-as-user-systemd`
 - Reload and enable: `systemctl --user daemon-reload && systemctl --user enable --now onleiharr`
 - Logs: `journalctl --user -u onleiharr -f`
+
+### Failed automatic loans and reservations
+
+The watcher makes up to `general.max_action_attempts` attempts per new title (default 3, minimum 1). After a rejection or a failed connection or token refresh before submission, it waits at least 15 minutes before trying again, then at least one hour between further attempts. A retry requires the title to appear in a later poll. Maintenance and login recovery do not consume attempts. Restarting the watcher primes the catalogue as usual and discards pending retries.
+
+With `new_media` enabled, the first rejection announces the retry. A later success or the final failure generates a result message. A limit of 1 produces only the result. If a timeout or server error leaves the outcome unclear, the watcher checks My Media for a loan and asks you to check manually if it cannot confirm one. It does not repeat the uncertain action. Failed notification delivery is retried separately with the latest result.
 
 ## Docker
 Build the image without adding local configuration or session files to the image:

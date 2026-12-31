@@ -7,6 +7,8 @@ class OnleiheAPIError(OnleiheError):
         super().__init__(message)
         self.status_code = status_code
         self.payload = payload
+        self.before_submission = False
+        self.after_lend = False
 
 
 class OnleiheAuthError(OnleiheAPIError):

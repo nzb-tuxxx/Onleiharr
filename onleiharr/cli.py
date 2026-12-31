@@ -39,6 +39,7 @@ from onleiharr.config import (
     AppConfig,
     ConfigError,
     DEFAULT_KEYWORD_MATCH_MODE,
+    DEFAULT_MAX_ACTION_ATTEMPTS,
     KEYWORD_MATCH_CONTAINS,
     KEYWORD_MATCH_WORD_START,
     LOG_LEVELS,
@@ -1112,6 +1113,8 @@ def maybe_lend_or_reserve(
         try:
             lend_result = client.lend(media.product_id)
         except OnleiheAPIError as exc:
+            if isinstance(exc, OnleiheAuthError) or exc.after_lend:
+                raise
             if is_maintenance_active(client):
                 raise MaintenanceDetectedError(
                     f"Auto lend failed for {media.product_id} while Onleihe maintenance is active"
@@ -1149,8 +1152,108 @@ def maybe_lend_or_reserve(
     return f"auto reserved - {availability_text(media)}", None
 
 
+@dataclass
+class PendingAction:
+    media: WatchedMedia
+    failures: int = 0
+    retry_at: float | None = None
+    reconcile: bool = False
+    message: str | None = None
+    download_path: Path | None = None
+
+    def rejected(self, limit: int) -> None:
+        self.failures += 1
+        if self.failures >= limit:
+            self.retry_at = None
+            self.message = f"auto lend/reserve failed after {self.failures} attempt(s) - please check manually"
+            return
+        delay = 900 if self.failures == 1 else 3600
+        self.retry_at = time.monotonic() + delay
+        if self.failures == 1:
+            self.message = "auto lend/reserve failed - will retry"
+
+
+def process_watch_action(
+    pending: PendingAction,
+    client: OnleiheClient,
+    config: AppConfig,
+    apobj: apprise.Apprise | None,
+    gourou_client: GourouClient | None,
+    rented_ids: set[str],
+    downloaded_ids: set[str],
+    *,
+    listed: bool,
+) -> bool:
+    """Return True once both the account action and delivery are settled."""
+    media = pending.media
+    if pending.retry_at is not None and listed and time.monotonic() >= pending.retry_at:
+        # A newer result supersedes an undelivered retry notice.
+        pending.message = None
+        pending.retry_at = None
+    if pending.message is None and pending.retry_at is None and not pending.reconcile:
+        try:
+            pending.message, pending.download_path = maybe_lend_or_reserve(
+                media, client, config, gourou_client, rented_ids, downloaded_ids
+            )
+        except OnleiheAuthError as exc:
+            pending.reconcile = exc.after_lend or media.product_id in rented_ids
+            raise
+        except MaintenanceDetectedError as exc:
+            if isinstance(exc.__cause__, OnleiheAPIError):
+                pending.reconcile = uncertain_action(exc.__cause__)
+            raise
+        except OnleiheAPIError as exc:
+            pending.reconcile = uncertain_action(exc)
+            if is_maintenance_active(client):
+                raise MaintenanceDetectedError("Watcher action interrupted") from exc
+            logger.error("Auto lend/reserve failed (HTTP %s).", exc.status_code)
+            if not pending.reconcile:
+                pending.rejected(getattr(config.general, "max_action_attempts", DEFAULT_MAX_ACTION_ATTEMPTS))
+        except Exception as exc:
+            logger.error("Unexpected watcher action failure (%s).", type(exc).__name__)
+            pending.message = "auto lend/reserve interrupted - please check manually"
+
+    if pending.reconcile:
+        # Never replay a POST when its result is unknown, even across reauthentication.
+        try:
+            item = _find_my_media_item(client, media.product_id)
+        except OnleiheAuthError:
+            raise
+        except OnleiheAPIError:
+            if is_maintenance_active(client):
+                raise MaintenanceDetectedError("Account check interrupted") from None
+            logger.error("Could not verify the account action.")
+            item = None
+        except Exception as exc:
+            logger.error("Unexpected account check failure (%s).", type(exc).__name__)
+            item = None
+        if item is not None and item.lend_id:
+            rented_ids.add(media.product_id)
+            pending.message = "lending confirmed in My Media"
+        else:
+            pending.message = "auto lend/reserve outcome unknown - please check manually"
+        pending.reconcile = False
+
+    if pending.message is not None:
+        if not notify(apobj, config.notification, "new_media", media, pending.message, pending.download_path):
+            logger.error("Media notification failed, retrying delivery.", extra={"local_only": True})
+            return False
+        pending.message = None
+    return pending.retry_at is None
+
+
+def uncertain_action(exc: OnleiheAPIError) -> bool:
+    # A connection failure on a follow-up read says nothing about the earlier POST.
+    if exc.after_lend:
+        return True
+    if exc.before_submission:
+        return False
+    code = exc.status_code
+    return code is None or code == 408 or not 400 <= code < 500
+
+
 def lend_failure_allows_reserve(exc: OnleiheAPIError) -> bool:
-    if isinstance(exc, OnleiheAuthError):
+    if exc.before_submission or exc.after_lend or isinstance(exc, OnleiheAuthError):
         return False
     if exc.status_code != 409 or not isinstance(exc.payload, dict):
         return False
@@ -1375,6 +1478,7 @@ def _watch(config: AppConfig, args: argparse.Namespace, apobj: apprise.Apprise |
     gourou_client = build_gourou_client(config)
     client = create_onleihe_client(config)
 
+    pending_actions: dict[str, PendingAction] = {}
     known_media_ids: set[str] = set()
     primed_sources: set[str] = set()
     rented_media_ids: set[str] = set()
@@ -1429,7 +1533,7 @@ def _watch(config: AppConfig, args: argparse.Namespace, apobj: apprise.Apprise |
             for product_id, sources in current_sources_by_id.items():
                 if product_id in known_media_ids:
                     continue
-                if sources & primed_sources:
+                if sources & primed_sources or product_id in pending_actions:
                     new_media_ids.add(product_id)
                 elif sources & newly_primed_sources:
                     known_media_ids.add(product_id)
@@ -1466,34 +1570,30 @@ def _watch(config: AppConfig, args: argparse.Namespace, apobj: apprise.Apprise |
                 else:
                     logger.debug("No new media found this cycle")
 
-                processed_media_ids: set[str] = set()
                 restart_poll_after_auth_recovery = False
-                for product_id in new_media_ids:
-                    media = current_media_by_id[product_id]
+                # Delivery and reconciliation can finish after a title leaves the page.
+                outstanding = {
+                    key for key, action in pending_actions.items()
+                    if action.message is not None or action.reconcile
+                }
+                for product_id in new_media_ids | outstanding:
+                    if product_id not in pending_actions:
+                        pending_actions[product_id] = PendingAction(current_media_by_id[product_id])
+                    pending = pending_actions[product_id]
+                    if product_id in new_media_ids and pending.retry_at is not None:
+                        pending.media = current_media_by_id[product_id]
+                    media = pending.media
                     try:
-                        message, download_path = maybe_lend_or_reserve(
-                            media,
-                            client,
-                            config,
-                            gourou_client,
-                            rented_media_ids,
-                            downloaded_media_ids,
-                        )
-                        notification_succeeded = notify(
-                            apobj, config.notification, "new_media", media, message, download_path
-                        )
-                        if not notification_succeeded:
-                            logger.error(
-                                "Notification for '%s' failed; leaving it new for a retry.",
-                                media.title,
-                                extra={"local_only": True},
-                            )
-                            continue
-                        processed_media_ids.add(product_id)
+                        if process_watch_action(
+                            pending, client, config, apobj, gourou_client,
+                            rented_media_ids, downloaded_media_ids,
+                            listed=product_id in new_media_ids,
+                        ):
+                            known_media_ids.add(product_id)
+                            del pending_actions[product_id]
                     except MaintenanceDetectedError:
                         logger.warning(
-                            "Auto lend for '%s' failed during Onleihe maintenance; "
-                            "leaving it new for a retry after maintenance.",
+                            "Pausing processing of '%s' during Onleihe maintenance.",
                             media.title,
                         )
                         wait_for_maintenance_end(
@@ -1514,18 +1614,7 @@ def _watch(config: AppConfig, args: argparse.Namespace, apobj: apprise.Apprise |
                         login_attempts = new_attempts
                         restart_poll_after_auth_recovery = True
                         break
-                    except OnleiheAPIError as exc:
-                        if suspend_if_maintenance_active(
-                            client,
-                            config.general.poll_interval_secs,
-                            failed_operation=f"Handling media '{media.title}'",
-                        ):
-                            break
-                        logger.exception("Onleihe API error handling media '%s': %s", media.title, exc)
-                    except Exception as exc:
-                        logger.exception("Error handling media '%s': %s", media.title, exc)
 
-                known_media_ids.update(processed_media_ids)
                 if restart_poll_after_auth_recovery:
                     continue
 

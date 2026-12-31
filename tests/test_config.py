@@ -518,3 +518,10 @@ def test_attach_downloads(tmp_path: Path) -> None:
         assert load_config(path, env={key: "yes"}).notification.attach_downloads
         with pytest.raises(ConfigError, match=key):
             load_config(path, env={key: "maybe"})
+
+
+@pytest.mark.parametrize("value", ["false", "0", "-1", "1.5", '"3"'])
+def test_invalid_action_limit(tmp_path: Path, value: str) -> None:
+    body = base_config().replace("[general]", f"[general]\nmax_action_attempts = {value}")
+    with pytest.raises(ConfigError, match="max_action_attempts"):
+        load_config(write_config(tmp_path, body), env={})
