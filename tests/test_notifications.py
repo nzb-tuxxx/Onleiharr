@@ -304,3 +304,128 @@ def test_oidc_alert_after_last_attempt(
     assert login.call_count == 2
     assert [call.kwargs["title"] for call in target.notify.call_args_list] == expected
     assert "private token" not in str(target.notify.call_args_list)
+
+
+@pytest.mark.parametrize("event", ["new_media", "my_media_download"])
+@pytest.mark.parametrize("attach", [True, False])
+def test_file_attachment_switch(
+    config: AppConfig, target: Mock, tmp_path: Path, event: str, attach: bool
+) -> None:
+    file = tmp_path / "book.epub"
+    file.touch()
+    server = Mock(attachment_support=True)
+    target.find.return_value = [server]
+    media = Mock(title="Book", authors=[], cover_url="https://example.org/cover")
+    config.notification.attach_downloads = attach
+    assert notifications.notify(target, config.notification, event, media, "ok", file)
+    assert server.notify.call_args.kwargs["attach"] == [str(file) if attach else media.cover_url]
+    assert file.exists()
+
+
+@pytest.mark.parametrize(
+    ("event", "title"),
+    [
+        ("new_media", "Onleihe: New media"),
+        ("my_media_download", "Onleihe: New media"),
+        ("unmatched_media", "Onleihe: Unmatched media"),
+    ],
+)
+def test_media_notification_title(
+    config: AppConfig, target: Mock, event: str, title: str
+) -> None:
+    config.notification.events = frozenset({event})
+    media = Mock(title="Book", authors=[], cover_url=None)
+    assert notifications.notify(target, config.notification, event, media, "available", None)
+    assert target.notify.call_args.kwargs["title"] == title
+
+
+@pytest.mark.parametrize("event", ["new_media", "my_media_download", "unmatched_media"])
+def test_media_delivery_logged_locally(
+    config: AppConfig, target: Mock, caplog: pytest.LogCaptureFixture, event: str
+) -> None:
+    config.notification.events = frozenset({event})
+    media = Mock(title="Book", product_id="book-1", authors=[], cover_url=None)
+    with caplog.at_level(logging.INFO), forward_logs(target, "INFO"):
+        assert notifications.notify(target, config.notification, event, media, "available", None)
+    target.notify.assert_called_once()
+    assert caplog.messages == [f"Sent {event} notification for 'Book' (product_id='book-1')."]
+    assert caplog.records[0].levelno == logging.INFO
+
+
+def test_skipped_or_failed_media_delivery_never_logged_as_sent(
+    config: AppConfig, target: Mock, caplog: pytest.LogCaptureFixture
+) -> None:
+    media = Mock(title="Book", product_id="book-1", authors=[], cover_url=None)
+    settings = config.notification
+    with caplog.at_level(logging.INFO):
+        assert notifications.notify(target, settings, "unmatched_media", media, "available", None)
+        target.notify.assert_not_called()
+        assert notifications.notify(None, settings, "new_media", media, "available", None)
+        target.notify.return_value = False
+        assert not notifications.notify(target, settings, "new_media", media, "available", None)
+    assert [record.levelno for record in caplog.records] == [logging.WARNING, logging.ERROR]
+
+
+@pytest.mark.parametrize("level", ["INFO", "DEBUG"])
+def test_http_request_lines_require_debug(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture, level: str
+) -> None:
+    root = logging.getLogger()
+    monkeypatch.setattr(root, "handlers", [])
+    monkeypatch.setattr(root, "level", root.level)
+    http = logging.getLogger("httpx2")
+    monkeypatch.setattr(http, "filters", [])
+    cli.setup_logging(level)
+    http.info("HTTP Request: %s %s", "GET", "https://example.invalid/")
+    http.warning("Transport warning")
+    output = capsys.readouterr().err
+    assert ("HTTP Request:" in output) == (level == "DEBUG")
+    assert "Transport warning" in output
+
+
+@pytest.mark.parametrize(
+    ("configured", "environment", "options", "expected"),
+    [
+        (None, None, [], "INFO"),
+        ("debug", None, [], "DEBUG"),
+        ("WARNING", None, [], "WARNING"),
+        ("WARNING", "debug", [], "DEBUG"),
+        ("DEBUG", "WARNING", ["--log-level", "INFO"], "INFO"),
+    ],
+)
+def test_console_level_precedence(
+    config: AppConfig,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture,
+    configured: str | None,
+    environment: str | None,
+    options: list[str],
+    expected: str,
+) -> None:
+    root = logging.getLogger()
+    monkeypatch.setattr(root, "handlers", [])
+    monkeypatch.setattr(root, "level", root.level)
+    monkeypatch.delenv("ONLEIHARR_LOG_LEVEL", raising=False)
+    monkeypatch.setenv("ONLEIHARR_NOTIFICATION_LOG_LEVEL", "ERROR")
+    if environment:
+        monkeypatch.setenv("ONLEIHARR_LOG_LEVEL", environment)
+    if configured:
+        with config.config_path.open("a") as stream:
+            stream.write(f'\n[general]\nlog_level = "{configured}"\n')
+    run = Mock()
+    monkeypatch.setattr(cli, "run_loop", run)
+    assert cli.main(["-c", str(config.config_path), "watch", *options]) == 0
+    loaded = run.call_args.args[0]
+    assert loaded.general.log_level == expected
+    assert loaded.notification.log_level == "ERROR"
+    output = capsys.readouterr().err
+    assert ("Configured product watch ids" in output) == (expected == "DEBUG")
+    assert ("Loaded config" in output) == (expected != "WARNING")
+
+
+def test_invalid_console_level(config: AppConfig) -> None:
+    with config.config_path.open("a") as stream:
+        stream.write('\n[general]\nlog_level = "OFF"\n')
+    with pytest.raises(cli.ConfigError, match="general.log_level"):
+        load_config(config.config_path, env={})
+    assert load_config(config.config_path, env={"ONLEIHARR_LOG_LEVEL": "INFO"}).general.log_level == "INFO"

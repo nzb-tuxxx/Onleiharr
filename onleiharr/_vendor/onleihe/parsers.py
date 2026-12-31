@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any
 
 from .models import (
@@ -132,6 +133,19 @@ def parse_messages(payload) -> list[Message]:
     return [parse_message(item) for item in items if isinstance(item, dict)]
 
 
+def _stock_timestamp(value: Any) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    # Python 3.10 needs an explicit UTC offset for the API's trailing Z.
+    if value.endswith("Z"):
+        value = value[:-1] + "+00:00"
+    try:
+        timestamp = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return timestamp if timestamp.tzinfo is not None else None
+
+
 def parse_media_item(payload: dict[str, Any]) -> MediaItem:
     product = payload.get("product") if isinstance(payload.get("product"), dict) else payload
     licence_url = extract_licence_url(payload)
@@ -161,6 +175,7 @@ def parse_media_item(payload: dict[str, Any]) -> MediaItem:
         authors=authors,
         publisher=_publisher_name(product.get("publisher")),
         publication_date=product.get("publicationDate"),
+        last_in_stock=_stock_timestamp(payload.get("lastInStockDate")),
         covers=list(product.get("covers") or []),
         cover_url=_cover_url(product.get("covers")),
         categories=list(product.get("categories") or []),
@@ -189,6 +204,7 @@ def parse_product_details(payload: dict[str, Any]) -> ProductDetails:
         authors=base.authors,
         publisher=base.publisher,
         publication_date=base.publication_date,
+        last_in_stock=base.last_in_stock,
         covers=base.covers,
         cover_url=base.cover_url,
         categories=base.categories,

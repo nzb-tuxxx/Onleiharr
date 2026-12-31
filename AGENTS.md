@@ -47,22 +47,24 @@ GitHub Actions and releases
 
 Configuration Expectations
 - `onleiharr.toml` must define:
-  - [general]: poll_interval_secs, watch_product_ids (optional list), and keyword_match_mode (`contains` or `word_start`, optional).
-  - [[watch_categories]]: category_ids/category_urls plus keywords for each category watch.
+  - [general]: poll_interval_secs, log_level (console and journal, default INFO), watch_product_ids (optional list), and keyword_match_mode (`contains` or `word_start`, optional).
+  - [[watch_categories]]: category_ids/category_urls plus keywords for each category watch, optional notify_unmatched (default true).
   - [notification]: optional urls or apprise_config_path, events (new_media and my_media_download by default), log_level (CRITICAL by default), test_notification.
   - [credentials]: host, auth_type, onleihe_name or onleihe_id, and library_name or library_id; UPA also needs username/password, while OpenID uses a persisted session_path.
 - Optional `[external_auth]` for Munich OpenID only. Defaults are `auto_login = false`, `headless = true`, `timeout_secs = 120.0`, and `max_login_attempts = 5`. For automated login, `ONLEIHARR_EXTERNAL_USERNAME` and `ONLEIHARR_EXTERNAL_PASSWORD` override the section's username and password individually. Never write these credentials from the wizard.
 - Keep Playwright optional. Prefer system Chromium/Chrome and support managed Chromium. Auto-login attempts share a limit across an interrupted watch cycle. Preserve one recovery for UPA. Interactive `--login` must work without the service’s external credentials. Use one deadline for each automated browser attempt and validate form destinations before entering credentials.
-- Env overrides: `ONLEIHARR_CONFIG`, `ONLEIHARR_USERNAME`, `ONLEIHARR_PASSWORD`, `ONLEIHARR_HOST`, `ONLEIHARR_ONLEIHE_NAME`, `ONLEIHARR_ONLEIHE_ID`, `ONLEIHARR_LIBRARY_NAME`, `ONLEIHARR_LIBRARY_ID`, `ONLEIHARR_AUTH_TYPE`, `ONLEIHARR_SESSION_PATH`, `ONLEIHARR_WATCH_PRODUCT_IDS`, `ONLEIHARR_NOTIFICATION_EVENTS`, `ONLEIHARR_NOTIFICATION_LOG_LEVEL`, `ONLEIHARR_APPRISE_URLS`, `ONLEIHARR_APPRISE_CONFIG`, `ONLEIHARR_POLL_INTERVAL`, `ONLEIHARR_TEST_NOTIFICATION`, and the `ONLEIHARR_GOUROU_*` variables.
+- Env overrides: `ONLEIHARR_CONFIG`, `ONLEIHARR_USERNAME`, `ONLEIHARR_PASSWORD`, `ONLEIHARR_HOST`, `ONLEIHARR_ONLEIHE_NAME`, `ONLEIHARR_ONLEIHE_ID`, `ONLEIHARR_LIBRARY_NAME`, `ONLEIHARR_LIBRARY_ID`, `ONLEIHARR_AUTH_TYPE`, `ONLEIHARR_SESSION_PATH`, `ONLEIHARR_WATCH_PRODUCT_IDS`, `ONLEIHARR_NOTIFICATION_EVENTS`, `ONLEIHARR_NOTIFICATION_LOG_LEVEL`, `ONLEIHARR_APPRISE_URLS`, `ONLEIHARR_APPRISE_CONFIG`, `ONLEIHARR_POLL_INTERVAL`, `ONLEIHARR_LOG_LEVEL`, `ONLEIHARR_TEST_NOTIFICATION`, `ONLEIHARR_NOTIFICATION_ATTACH_DOWNLOADS`, and the `ONLEIHARR_GOUROU_*` variables.
 - `watch_product_ids` are explicit product/series watches and do not use keyword checks.
-- `watch_categories` use the vendored API to resolve category tree element ids to API search queries, then filter by keywords according to the global keyword_match_mode.
+- `watch_categories` use the vendored API for category tree IDs (`categories=`) or Thema hierarchy searches (`categoryId=`) in separate watches. Accept HTTP URLs with a warning and supplemental filter or sort URLs when the watch supplies a category elsewhere. Always sort descending using only the watch’s explicit `sort_field` (`licence.stockChangedTimestamp` by default or `publicationDate`). Ignore URL sorting and warn once per watch on conflicts. Keep both wizard modes and the config loader on the same validation path. Apply global keyword_match_mode to both search types.
 - Do not add backward compatibility for old Onleihe v1/v2 frontend URLs unless explicitly requested.
 
 Runtime Behaviors to Preserve
 - Main loop polls configured product/category watches, caches known product ids, sends notifications on new items.
 - The explicit watcher command is `onleiharr watch`; installed user systemd units must use it.
+- Bound automatic lending and reservation attempts per title with `general.max_action_attempts` (default 3). Retry rejections after 15 minutes and then hourly. Reconcile uncertain outcomes without resubmitting. Track the actual action in memory and check My Media up to three times for loans or once for reservations, including fallback reservations. Keep pending delivery separate and report first failure and final outcome through `new_media`.
 - Product watches auto-lend/reserve without keyword filtering.
 - Category watches auto-lend/reserve only after keyword match.
+- For stock-sorted categories, keep the newest valid stock timestamp from each watch's first successful page in memory before keyword filtering. Suppress older arrivals for both media events and new actions. Preserve pending retries and ID-based handling for ties, unknown dates and other sorts.
 - Apprise notifications are HTML-rich strings; keep formatting intact.
 - Missing notification targets must not crash the watcher; log skipped notifications instead.
 - My-media/lendings polling uses the v3 API, not HTML scraping.
@@ -100,13 +102,16 @@ Error Handling
 - Do not expose usernames, passwords, tokens, ACSM URLs, or full API responses in normal logs.
 
 Watcher logging and notifications
-- Choose the level by the outcome. The watcher forwards records at or above `notification.log_level` to Apprise. `OFF` disables forwarding. Keep the console threshold (`--log-level`) independent.
-- `DEBUG` for repetitive diagnostics such as per-target counts, unchanged polls and continued maintenance.
+- Choose the level by the outcome. The watcher forwards records at or above `notification.log_level` to Apprise. `OFF` disables forwarding. Keep the console threshold independent. Resolve `--log-level` before `ONLEIHARR_LOG_LEVEL`, then `general.log_level`, then `INFO`.
+- `DEBUG` for HTTP request lines and continued maintenance. Log per-watch summaries locally at `INFO`. Omit new counts on the first successful poll of each source, including recovery. Exclude retries and suppressed backfill from new counts.
 - `INFO` for normal milestones such as cache priming, successful downloads, maintenance ending and successful reauthentication.
 - `WARNING` when the watcher can adapt, wait or recover. Examples include entering maintenance, starting a fresh login and an unavailable optional downloader.
 - `ERROR` for a failed operation while the watcher can continue or retry. Examples include one failed API request, download or automated login attempt. Use `logger.exception` only when a local traceback is useful and safe.
 - `CRITICAL` for terminal watcher failures or a condition that requires user intervention. Examples include an unusable OpenID session after recovery is exhausted, rejected UPA credentials, fatal startup errors and unexpected crashes. Let auth failures reach the recovery logic before catching broader API exceptions. Emit one terminal record in `run_loop`, preserve the failure exit status and include safe recovery instructions. A successful retry, normal exit or Ctrl+C never warrants a critical alert.
+- For automatic account actions log the title, action and attempt locally. Use bounded technical message IDs or transport error types. For unexpected failures include frame locations only, without exception text or source lines.
 - Keep watcher log templates literal. Pass variable data as separate %-arguments. Apprise keeps numeric arguments and masks other arguments. Never embed credentials, URLs with tokens, raw responses or exceptions in templates or custom notification bodies. Keep delivery diagnostics local to prevent recursion. Review and test new logger names before allowing forwarding.
+- Keep `notification.attach_downloads` enabled by default and commented out in generated configs. Disabling it suppresses downloaded files for new_media and my_media_download while preserving covers.
+- `unmatched_media` is opt-in via notification.events. Respect each category’s notify_unmatched flag. Deduplicate by product, prefer product/keyword matches and keep unmatched notices independent of account actions, retries and downloads.
 - Route media through `notifications.notify`. A disabled event counts as handled. Preserve lending, retries, downloads and cache state independently of the event filter. Keep deprecated notification keys read-only for migration. Test enabled, suppressed, recovered and terminal paths with mocked Apprise.
 
 Testing Guidance

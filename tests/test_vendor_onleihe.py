@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import gzip
 from typing import Any
+from uuid import uuid4
 
 import httpx2
 import pytest
@@ -508,3 +509,32 @@ def test_category_element_cache_expires():
     client.build_category_search_body(["cat-a"])
 
     assert calls == [["cat-a"], ["cat-a"]]
+
+
+def test_read_failure_after_lend_is_distinct_from_rejection(monkeypatch: pytest.MonkeyPatch) -> None:
+    with OnleiheClient(onleihe_id="oid", library_id="lid") as client:
+        client.session = SessionState(access_token="access", user_id="uid")
+        monkeypatch.setattr(client, "_post", lambda *args, **kwargs: {})
+
+        def expired() -> None:
+            raise OnleiheAuthError("expired", status_code=401)
+
+        monkeypatch.setattr(client, "get_my_media_items", expired)
+        with pytest.raises(OnleiheAuthError) as caught:
+            client.lend("book")
+        assert caught.value.after_lend
+
+
+def test_unfinished_lending_job_is_unconfirmed(monkeypatch: pytest.MonkeyPatch) -> None:
+    with OnleiheClient(onleihe_id="oid", library_id="lid") as client:
+        client.session = SessionState(access_token="access", user_id="uid")
+        job = JobStatus(id=uuid4().hex, state="IN_PROGRESS", completed=False)
+        monkeypatch.setattr(client, "_post", lambda *args, **kwargs: {"id": job.id, "state": job.state})
+        monkeypatch.setattr(client, "wait_for_job", lambda *args, **kwargs: job)
+        monkeypatch.setattr(client, "get_my_media_items", lambda: pytest.fail("premature account check"))
+        assert client.lend(uuid4().hex)["lend_unconfirmed"] is True
+
+
+@pytest.mark.parametrize("value", ["limit\nprivate", "https://example.org", "x" * 65, 123, None])
+def test_unsafe_message_id_is_omitted(value: object) -> None:
+    assert OnleiheAPIError("failed", payload={"messageId": value}).message_id is None

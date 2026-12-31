@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any, Callable
 from urllib.parse import urlencode, urlsplit, urlunsplit
 
@@ -43,6 +45,16 @@ DEFAULT_USER_AGENT = (
 DEFAULT_SEARCH_SIZE = 50
 DEFAULT_CATEGORY_ELEMENTS_CACHE_TTL_SECS = 6 * 60 * 60
 NEWEST_PUBLICATION_SORT: list[dict[str, str]] = [{"field": "publicationDate", "order": "DESC"}]
+
+
+@contextmanager
+def _lend_followup() -> Iterator[None]:
+    """Distinguish failed reads after an accepted POST from a rejected loan."""
+    try:
+        yield
+    except OnleiheAPIError as exc:
+        exc.after_lend = True
+        raise
 
 
 class OnleiheClient:
@@ -478,6 +490,28 @@ class OnleiheClient:
             "sort": sort if sort is not None else list(NEWEST_PUBLICATION_SORT),
         }
 
+    def search_thema_categories(
+        self,
+        codes: list[str],
+        *,
+        sort: list[dict[str, Any]],
+        post_filters: list[dict[str, Any]],
+    ) -> SearchResultPage:
+        if not codes or not all(code.strip() for code in codes):
+            raise ValueError("At least one Thema code is required")
+        hierarchy = {
+            "field": "themaCategories.id",
+            "values": codes,
+            "type": "HIERARCHY",
+            "operator": "OR",
+        }
+        return self.search_media(
+            size=DEFAULT_SEARCH_SIZE,
+            sort=sort,
+            post_filters=[hierarchy, *post_filters],
+            require_login=False,
+        )
+
     def search_category_elements(
         self,
         category_element_ids: list[str],
@@ -624,11 +658,12 @@ class OnleiheClient:
         if wait_for_acsm and response.get("acsm_url") is None and response.get("acs_drm_uri") is None:
             job_id = _job_id_from_response(response)
             if job_id:
-                job = self.wait_for_job(
-                    job_id,
-                    timeout=job_timeout,
-                    poll_interval=job_poll_interval,
-                )
+                with _lend_followup():
+                    job = self.wait_for_job(
+                        job_id,
+                        timeout=job_timeout,
+                        poll_interval=job_poll_interval,
+                    )
                 if job.api_error:
                     status_code = _int_or_none(job.api_error.get("statusCode"))
                     raise OnleiheAPIError(
@@ -636,6 +671,9 @@ class OnleiheClient:
                         status_code=status_code,
                         payload=job.api_error,
                     )
+                # wait_for_job also returns the last status when its deadline expires.
+                if job.state in {"FAILED", "ERROR"} or (not job.completed and job.state != "DONE"):
+                    response["lend_unconfirmed"] = True
                 response["job"] = job.raw
                 response["licence_url"] = job.licence_url
                 response["acsm_url"] = job.acsm_url
@@ -643,8 +681,13 @@ class OnleiheClient:
                 response["care_drm_uri"] = job.care_drm_uri
                 response["pdf_url"] = job.pdf_url
                 response["epub_url"] = job.epub_url
+        # The caller reconciles unfinished jobs against My Media on its own schedule.
+        if response.get("lend_unconfirmed"):
+            return response
         if wait_for_acsm and response.get("acsm_url") is None and response.get("acs_drm_uri") is None:
-            for item in self.get_my_media_items():
+            with _lend_followup():
+                items = self.get_my_media_items()
+            for item in items:
                 if item.product_id == product_id or item.id == product_id:
                     response["licence_url"] = item.licence_url
                     response["acsm_url"] = item.acsm_url
@@ -739,11 +782,19 @@ class OnleiheClient:
             page += 1
         raise OnleiheAPIError(f"Library {library_id} not found in public library list")
 
+    def _refresh_before_request(self) -> None:
+        # The intended request is either unsent or was explicitly rejected with 401.
+        try:
+            self.refresh()
+        except OnleiheAPIError as exc:
+            exc.before_submission = True
+            raise
+
     def _ensure_login(self) -> None:
         if not self.session.access_token:
             raise OnleiheAuthError("This method requires login() first")
         if self.session.expires_at and self.session.expires_at - 30 <= int(time.time()):
-            self.refresh()
+            self._refresh_before_request()
 
     def _ensure_anonymous_session(self) -> None:
         if self.session.access_token:
@@ -818,7 +869,7 @@ class OnleiheClient:
         if response.status_code in expected:
             return response
         if send_auth and response.status_code == 401 and self.session.refresh_token and not _retried:
-            self.refresh()
+            self._refresh_before_request()
             return self._request(
                 method,
                 path,
@@ -897,9 +948,14 @@ class OnleiheClient:
             except (httpx2.TimeoutException, httpx2.NetworkError, httpx2.RemoteProtocolError) as exc:
                 last_error = exc
                 if method.upper() not in {"GET", "HEAD"} or attempt == 2:
-                    raise OnleiheAPIError(
+                    error = OnleiheAPIError(
                         f"Onleihe API request failed: {method} {safe_url}: {type(exc).__name__}"
-                    ) from None
+                    )
+                    error.transport_error = type(exc).__name__
+                    error.before_submission = isinstance(
+                        exc, (httpx2.ConnectError, httpx2.ConnectTimeout, httpx2.PoolTimeout)
+                    )
+                    raise error from None
                 time.sleep(0.2 * (attempt + 1))
         error_type = type(last_error).__name__ if last_error is not None else "HTTPError"
         raise OnleiheAPIError(

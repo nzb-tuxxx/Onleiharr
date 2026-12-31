@@ -1,6 +1,10 @@
 from __future__ import annotations
 
 import stat
+from pathlib import Path
+from unittest.mock import Mock
+
+import pytest
 
 import onleiharr.wizard as wizard
 from onleiharr._vendor.onleihe import Library
@@ -40,6 +44,8 @@ def test_build_config_text_loads_without_notifications_or_watches(tmp_path):
 
     config = load_config(path, env={})
 
+    assert "# attach_downloads = true" in path.read_text().splitlines()
+    assert config.notification.attach_downloads
     assert config.notification.urls == []
     assert config.notification.events == {"new_media", "my_media_download"}
     assert config.notification.log_level == "CRITICAL"
@@ -77,6 +83,10 @@ def test_build_config_text_writes_product_and_category_watches(tmp_path):
 
     config = load_config(path, env={})
 
+    assert "# notify_unmatched = true" in text
+    assert '"unmatched_media"' in text
+    assert config.general.watch_categories[0].notify_unmatched
+    assert "unmatched_media" not in config.notification.events
     assert '# bin_dir = "~/bin"' in text
     assert 'download_permissions = "0644"' in text
     assert config.general.watch_product_ids == ["product-1"]
@@ -85,7 +95,8 @@ def test_build_config_text_writes_product_and_category_watches(tmp_path):
     assert config.general.watch_categories[0].sort_field == "licence.stockChangedTimestamp"
     assert config.general.keyword_match_mode == "word_start"
     assert 'keyword_match_mode = "word_start"' in text
-    assert '# Alternative: sort_field = "publicationDate"' in text
+    assert '# sort_field = "licence.stockChangedTimestamp"' in text
+    assert '# sort_field = "publicationDate"' in text
 
 
 def test_normalize_host_accepts_urls_and_hosts():
@@ -140,3 +151,27 @@ def test_curses_library_selection_loads_host_libraries_before_typing(tmp_path, m
 
     assert selected == munich
     assert any("Münchner Stadtbibliothek" in line for line in screen.lines)
+
+
+@pytest.mark.parametrize("curses_mode", [False, True])
+def test_category_wizard_rejects_mixed_watch_then_accepts_thema(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, curses_mode: bool
+) -> None:
+    instance = FirstStartWizard(tmp_path / "test.toml", version="test")
+    thema = "https://niedersachsen.onleihe.de/search?categoryId=U"
+    answers = Mock(side_effect=[True, True, False])
+    entries = Mock(side_effect=[[thema, wizard.CATEGORY_EXAMPLE], [thema], ["Python"]])
+    if curses_mode:
+        monkeypatch.setattr(instance, "_curses_confirm", answers)
+        monkeypatch.setattr(instance, "_curses_input", Mock(return_value="Books"))
+        monkeypatch.setattr(instance, "_curses_multiline", entries)
+        monkeypatch.setattr(instance, "_curses_page", Mock())
+        watches = instance._curses_category_watches(Mock())
+    else:
+        monkeypatch.setattr(wizard, "_prompt_bool", answers)
+        monkeypatch.setattr(wizard, "_prompt", Mock(return_value="Books"))
+        monkeypatch.setattr(instance, "_line_list", entries)
+        watches = instance._line_category_watches()
+    assert watches == [
+        {"description": "Books", "category_urls": [thema], "keywords": ["Python"]}
+    ]

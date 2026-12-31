@@ -136,6 +136,9 @@ download_permissions = "0600"
     [
         ("", {}, {"new_media", "my_media_download"}),
         ("events = []", {}, set()),
+        ('events = ["unmatched_media"]', {}, {"unmatched_media"}),
+        ("events = []", {"ONLEIHARR_NOTIFICATION_EVENTS": "unmatched_media"}, {"unmatched_media"}),
+        ("[gourou]\nlendings_notify = true", {}, {"new_media", "my_media_download"}),
         ('events = ["my_media_download"]', {}, {"my_media_download"}),
         ("", {"ONLEIHARR_NOTIFICATION_EVENTS": ""}, set()),
         (
@@ -258,7 +261,7 @@ def test_extract_category_ids_from_url_decodes_browser_categories():
     assert ids == ["cat-a", "cat-b"]
 
 
-def test_load_config_derives_media_type_and_sort_from_category_url(tmp_path: Path):
+def test_category_url_preserves_filters_but_ignores_sorting(tmp_path: Path) -> None:
     body = base_config().replace(
         "https://niedersachsen.onleihe.de/search?categories=%5B%22cat-2%22%2C%22cat-1%22%5D",
         "https://niedersachsen.onleihe.de/search?categories=%5B%22cat-2%22%5D&mediaType=E_BOOK%2CE_AUDIO&language=ger&authors_fullName=Ada&publisher.name=Pub&rating.value=4&licence.isAvailable=true&sortField=publicationDate&sortType=ascending",
@@ -275,22 +278,22 @@ def test_load_config_derives_media_type_and_sort_from_category_url(tmp_path: Pat
         {"field": "rating.value", "values": ["4"]},
         {"field": "licence.isAvailable", "values": ["true"]},
     ]
-    assert watch.sort_field == "publicationDate"
+    assert watch.sort_field == "licence.stockChangedTimestamp"
     assert watch.sort_order == "DESC"
 
 
-def test_explicit_category_sort_field_overrides_url(tmp_path: Path):
+def test_explicit_category_sort_field_overrides_url(tmp_path: Path) -> None:
     body = base_config().replace(
         'keywords = ["python"]',
-        'sort_field = "licence.stockChangedTimestamp"\nkeywords = ["python"]',
+        'sort_field = "publicationDate"\nkeywords = ["python"]',
     ).replace(
         "https://niedersachsen.onleihe.de/search?categories=%5B%22cat-2%22%2C%22cat-1%22%5D",
-        "https://niedersachsen.onleihe.de/search?categories=%5B%22cat-2%22%5D&sortField=publicationDate",
+        "https://niedersachsen.onleihe.de/search?categories=%5B%22cat-2%22%5D&sortField=licence.stockChangedTimestamp",
     )
 
     config = load_config(write_config(tmp_path, body))
 
-    assert config.general.watch_categories[0].sort_field == "licence.stockChangedTimestamp"
+    assert config.general.watch_categories[0].sort_field == "publicationDate"
 
 
 def test_category_watch_requires_keywords(tmp_path: Path):
@@ -498,3 +501,140 @@ def test_external_password_preserves_significant_spaces(tmp_path: Path) -> None:
         tmp_path, _open_id_config() + '\n[external_auth]\npassword = " test "\n'
     )
     assert load_config(path, env={}).external_auth.password == " test "
+
+
+def test_attach_downloads(tmp_path: Path) -> None:
+    path = tmp_path / "onleiharr.toml"
+    ensure_default_config(path)
+    assert "# attach_downloads = true" in path.read_text().splitlines()
+    assert load_config(write_config(tmp_path, base_config()), env={}).notification.attach_downloads
+    for value in ("true", "false", '"false"'):
+        body = base_config().replace("[notification]", f"[notification]\nattach_downloads = {value}")
+        write_config(tmp_path, body)
+        if value.startswith('"'):
+            with pytest.raises(ConfigError, match="attach_downloads"):
+                load_config(path, env={})
+            continue
+        assert load_config(path, env={}).notification.attach_downloads == (value == "true")
+        key = "ONLEIHARR_NOTIFICATION_ATTACH_DOWNLOADS"
+        assert not load_config(path, env={key: "off"}).notification.attach_downloads
+        assert load_config(path, env={key: "yes"}).notification.attach_downloads
+        with pytest.raises(ConfigError, match=key):
+            load_config(path, env={key: "maybe"})
+
+
+@pytest.mark.parametrize("value", ["false", "0", "-1", "1.5", '"3"'])
+def test_invalid_action_limit(tmp_path: Path, value: str) -> None:
+    body = base_config().replace("[general]", f"[general]\nmax_action_attempts = {value}")
+    with pytest.raises(ConfigError, match="max_action_attempts"):
+        load_config(write_config(tmp_path, body), env={})
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "categoryId=", "categoryId=U,", "categoryId=%20", "categoryId=U&categories=[]",
+        "categoryId=U&themaCategory=F", "categories=broken", "categories=[]",
+        "categories=[null]", "mediaType=E_MAGAZINE",
+    ],
+)
+def test_invalid_category_urls(tmp_path: Path, query: str) -> None:
+    body = base_config().replace('category_ids = ["cat-1"]', "").replace(
+        "categories=%5B%22cat-2%22%2C%22cat-1%22%5D", query
+    )
+    with pytest.raises(ConfigError):
+        load_config(write_config(tmp_path, body), env={})
+
+
+def test_thema_watch_is_separate_from_tree_ids(tmp_path: Path) -> None:
+    body = base_config().replace(
+        "categories=%5B%22cat-2%22%2C%22cat-1%22%5D",
+        "categoryId=U,F&categoryId=U&sortField=publicationDate&mediaType=E_MAGAZINE",
+    )
+    with pytest.raises(ConfigError, match="separate"):
+        load_config(write_config(tmp_path, body), env={})
+    body = body.replace('category_ids = ["cat-1"]', "")
+    watch = load_config(write_config(tmp_path, body), env={}).general.watch_categories[0]
+    assert watch.category_ids == []
+    assert watch.thema_codes == ["U", "F"]
+    assert watch.media_types == ["E_MAGAZINE"]
+    assert watch.sort_field == "licence.stockChangedTimestamp"
+
+
+def test_notify_unmatched_category_override(tmp_path: Path) -> None:
+    path = write_config(tmp_path, base_config())
+    assert load_config(path, env={}).general.watch_categories[0].notify_unmatched
+    body = base_config().replace("[[watch_categories]]", "[[watch_categories]]\nnotify_unmatched = false")
+    assert not load_config(write_config(tmp_path, body), env={}).general.watch_categories[0].notify_unmatched
+    with pytest.raises(ConfigError, match="notify_unmatched"):
+        load_config(write_config(tmp_path, body.replace("false", '"false"')), env={})
+
+
+def test_http_category_is_parsed_locally(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    body = base_config().replace("https://", "http://").replace("?categories=", "?secret=x&categories=")
+    watch = load_config(write_config(tmp_path, body), env={}).general.watch_categories[0]
+    assert watch.category_ids == ["cat-1", "cat-2"]
+    assert "entry 1" in caplog.text and "HTTPS" in caplog.text
+    assert "secret=x" not in caplog.text
+
+
+@pytest.mark.parametrize("source", ["ids", "categories=%5B%22cat%22%5D", "categoryId=WT"])
+def test_supplemental_category_urls(tmp_path: Path, source: str) -> None:
+    prefix = "https://niedersachsen.onleihe.de/search?"
+    body = base_config().replace(
+        "categories=%5B%22cat-2%22%2C%22cat-1%22%5D", "language=ger"
+    )
+    if source != "ids":
+        body = body.replace('category_ids = ["cat-1"]', "")
+        body = body.replace("category_urls = [", f'category_urls = ["{prefix}{source}",')
+    body = body.replace("category_urls = [", f'category_urls = ["{prefix}sortField=publicationDate",')
+    watch = load_config(write_config(tmp_path, body), env={}).general.watch_categories[0]
+    assert watch.filters == [{"field": "language", "values": ["ger"]}]
+    assert watch.sort_field == "licence.stockChangedTimestamp"
+
+
+@pytest.mark.parametrize("url", [
+    "ftp://example.org/?categoryId=WT", "?categoryId=WT", "https:///search?language=ger",
+    "https://example.org/?unknown=1", "https://example.org/?categories=broken",
+])
+def test_bad_supplemental_url_names_watch(tmp_path: Path, url: str) -> None:
+    body = base_config() + f"""
+[[watch_categories]]
+category_ids = ["cat"]
+category_urls = ["{url}"]
+keywords = ["Japan"]
+"""
+    with pytest.raises(ConfigError, match="watch_categories entry 2:"):
+        load_config(write_config(tmp_path, body), env={})
+
+
+@pytest.mark.parametrize("value", ['"lastInStockDate"', '""', 'false', '["publicationDate"]'])
+def test_invalid_category_sort_field_names_watch(tmp_path: Path, value: str) -> None:
+    body = base_config().replace("[[watch_categories]]", f"[[watch_categories]]\nsort_field = {value}")
+    with pytest.raises(
+        ConfigError, match=r"entry 1: sort_field.*licence.stockChangedTimestamp.*publicationDate"
+    ):
+        load_config(write_config(tmp_path, body), env={})
+
+
+@pytest.mark.parametrize(
+    ("query", "warnings"),
+    [
+        ("sortField=licence.stockChangedTimestamp&sortType=descending", 0),
+        ("sortType=ascending", 1),
+        ("sortField=publicationDate", 1),
+        ("sortField=licence.stockChangedTimestamp&sortField=private-value", 1),
+    ],
+)
+def test_url_sort_warning_once_per_watch(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, query: str, warnings: int
+) -> None:
+    body = base_config().replace(
+        "category_urls = [",
+        f'category_urls = ["https://example.invalid/search?language=ger&{query}",',
+    ).replace("?categories=", f"?{query}&categories=")
+    watch = load_config(write_config(tmp_path, body), env={}).general.watch_categories[0]
+    assert watch.sort_field == "licence.stockChangedTimestamp"
+    assert watch.sort_order == "DESC"
+    assert caplog.text.count("entry 1: ignoring conflicting URL sorting") == warnings
+    assert "private-value" not in caplog.text

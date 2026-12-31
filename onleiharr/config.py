@@ -20,8 +20,10 @@ except ModuleNotFoundError:  # pragma: no cover
 
 
 logger = getLogger(__name__)
-NOTIFICATION_EVENTS = frozenset({"new_media", "my_media_download"})
+DEFAULT_NOTIFICATION_EVENTS = frozenset({"new_media", "my_media_download"})
+NOTIFICATION_EVENTS = DEFAULT_NOTIFICATION_EVENTS | {"unmatched_media"}
 LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
+DEFAULT_MAX_ACTION_ATTEMPTS = 3
 DEFAULT_FILENAME = "onleiharr.toml"
 DEFAULT_CATEGORY_SORT_FIELD = "licence.stockChangedTimestamp"
 KEYWORD_MATCH_CONTAINS = "contains"
@@ -53,6 +55,12 @@ class WatchCategory:
     filters: list[dict[str, Any]] = field(default_factory=list)
     sort_field: str = DEFAULT_CATEGORY_SORT_FIELD
     sort_order: str = "DESC"
+    thema_codes: list[str] = field(default_factory=list)
+    notify_unmatched: bool = True
+
+    @property
+    def label(self) -> str:
+        return self.description or ",".join((self.category_ids or self.thema_codes)[:2])
 
 
 @dataclass
@@ -60,8 +68,9 @@ class NotificationConfig:
     urls: list[str]
     apprise_config_path: Path | None
     test_notification: bool
-    events: frozenset[str] = NOTIFICATION_EVENTS
+    events: frozenset[str] = DEFAULT_NOTIFICATION_EVENTS
     log_level: str = "CRITICAL"
+    attach_downloads: bool = True
 
 
 @dataclass
@@ -82,6 +91,8 @@ class GeneralConfig:
     watch_product_ids: list[str]
     watch_categories: list[WatchCategory]
     keyword_match_mode: str = DEFAULT_KEYWORD_MATCH_MODE
+    max_action_attempts: int = DEFAULT_MAX_ACTION_ATTEMPTS
+    log_level: str = "INFO"
 
 
 @dataclass
@@ -110,8 +121,8 @@ class ConfigError(Exception):
 
 TOP_LEVEL_KEYS = {"general", "watch_categories", "notification", "credentials", "gourou", "external_auth"}
 SECTION_KEYS = {
-    "general": {"poll_interval_secs", "watch_product_ids", "keyword_match_mode"},
-    "notification": {"urls", "apprise_config_path", "test_notification", "events", "log_level", "email"},
+    "general": {"log_level", "max_action_attempts", "poll_interval_secs", "watch_product_ids", "keyword_match_mode"},
+    "notification": {"urls", "apprise_config_path", "test_notification", "events", "log_level", "attach_downloads", "email"},
     "credentials": {
         "username",
         "password",
@@ -141,6 +152,7 @@ WATCH_CATEGORY_KEYS = {
     "category_ids",
     "category_urls",
     "keywords",
+    "notify_unmatched",
     "media_types",
     "filters",
     "sort_field",
@@ -181,6 +193,8 @@ def _default_template() -> str:
 
 [general]
 poll_interval_secs = 300.0
+# log_level = "INFO"  # Console and systemd journal
+# max_action_attempts = 3
 keyword_match_mode = "word_start"
 watch_product_ids = [
   "69b3ed6bc56755bf97cb3b9a", # example: magazine/product series
@@ -188,6 +202,7 @@ watch_product_ids = [
 
 [[watch_categories]]
 description = "Sachbuch & Ratgeber"
+# notify_unmatched = true
 category_ids = [
   "65afa17e40246d5939bdbb53",
   "65afa17e40246d5939bdbb54",
@@ -195,8 +210,8 @@ category_ids = [
 category_urls = [
   # "https://niedersachsen.onleihe.de/search?categories=%5B%2265afa17e40246d5939bdbb53%22%5D",
 ]
-sort_field = "licence.stockChangedTimestamp"  # Recommended: newest Onleihe stock changes first.
-# Alternative: sort_field = "publicationDate"  # Newest bibliographic publication dates first.
+# sort_field = "licence.stockChangedTimestamp"  # Default: newest stock changes first.
+# sort_field = "publicationDate"  # Newest bibliographic publication dates first.
 keywords = [
   "keyword fragment one",
   "keyword fragment two",
@@ -208,10 +223,13 @@ keywords = [
 #   "pover://{user_key}@{app_token}/?format=html&priority=-1",
 # ]
 # apprise_config_path = "apprise.yml"
-# Use [] to disable media notifications.
+# Use [] to disable media notifications. Add "unmatched_media" for other category titles.
 events = ["new_media", "my_media_download"]
 # OFF, CRITICAL, ERROR, WARNING, INFO, DEBUG
 log_level = "CRITICAL"
+# Attach downloaded media to notifications on supported targets.
+# Disable this when using public notification relays.
+# attach_downloads = true
 test_notification = false
 
 [gourou]
@@ -237,7 +255,16 @@ password = "your-password"
 """
 
 
-def load_config(path: Path, env: os._Environ[str] | None = None) -> AppConfig:
+def console_log_level(value: object) -> str:
+    level = str(value).strip().upper()
+    if level not in LOG_LEVELS:
+        raise ConfigError("Invalid general.log_level. Expected DEBUG, INFO, WARNING, ERROR or CRITICAL.")
+    return level
+
+
+def load_config(
+    path: Path, env: os._Environ[str] | None = None, *, cli_log_level: str | None = None
+) -> AppConfig:
     environ = env if env is not None else os.environ
     data = _read_toml(path)
     _validate_config_shape(data)
@@ -247,12 +274,18 @@ def load_config(path: Path, env: os._Environ[str] | None = None) -> AppConfig:
     credentials_section = _section(data, "credentials")
     gourou_section = _section(data, "gourou")
 
+    console_level = console_log_level(
+        cli_log_level or environ.get("ONLEIHARR_LOG_LEVEL", general_section.get("log_level", "INFO"))
+    )
     poll_interval_env = _env_float(environ.get("ONLEIHARR_POLL_INTERVAL"))
     poll_interval = (
         poll_interval_env
         if poll_interval_env is not None
         else float(general_section.get("poll_interval_secs", 300.0))
     )
+    max_attempts = general_section.get("max_action_attempts", DEFAULT_MAX_ACTION_ATTEMPTS)
+    if type(max_attempts) is not int or max_attempts < 1:
+        raise ConfigError("general.max_action_attempts must be a positive integer.")
     keyword_match_mode = str(
         general_section.get("keyword_match_mode", DEFAULT_KEYWORD_MATCH_MODE)
     ).strip()
@@ -299,6 +332,16 @@ def load_config(path: Path, env: os._Environ[str] | None = None) -> AppConfig:
             "Invalid notification.log_level. Expected OFF, CRITICAL, ERROR, WARNING, INFO or DEBUG."
         )
 
+    attach_downloads = notification_section.get("attach_downloads", True)
+    override = environ.get("ONLEIHARR_NOTIFICATION_ATTACH_DOWNLOADS")
+    if override is not None:
+        value = override.strip().lower()
+        if value not in {"1", "true", "yes", "on", "0", "false", "no", "off"}:
+            raise ConfigError("ONLEIHARR_NOTIFICATION_ATTACH_DOWNLOADS must be a boolean.")
+        attach_downloads = _env_bool(value)
+    if not isinstance(attach_downloads, bool):
+        raise ConfigError("notification.attach_downloads must be a boolean.")
+
     test_notification_env = environ.get("ONLEIHARR_TEST_NOTIFICATION")
     test_notification = (
         _env_bool(test_notification_env)
@@ -313,9 +356,11 @@ def load_config(path: Path, env: os._Environ[str] | None = None) -> AppConfig:
     return AppConfig(
         general=GeneralConfig(
             poll_interval_secs=float(poll_interval),
+            log_level=console_level,
             watch_product_ids=watch_product_ids,
             watch_categories=watch_categories,
             keyword_match_mode=keyword_match_mode,
+            max_action_attempts=max_attempts,
         ),
         notification=NotificationConfig(
             urls=apprise_urls,
@@ -323,6 +368,7 @@ def load_config(path: Path, env: os._Environ[str] | None = None) -> AppConfig:
             test_notification=test_notification,
             events=events,
             log_level=log_level,
+            attach_downloads=attach_downloads,
         ),
         credentials=credentials,
         gourou=gourou,
@@ -351,13 +397,13 @@ def _notification_events(
             if legacy is not None
             else gourou.get("lendings_notify", True)
         )
-        return NOTIFICATION_EVENTS if enabled else frozenset({"new_media"})
+        return DEFAULT_NOTIFICATION_EVENTS if enabled else frozenset({"new_media"})
     if not isinstance(events, list) or any(
         not isinstance(event, str) or event not in NOTIFICATION_EVENTS
         for event in events
     ):
         raise ConfigError(
-            "notification.events must be a list containing only new_media and my_media_download."
+            "notification.events must be a list containing only new_media, unmatched_media and my_media_download."
         )
     return frozenset(events)
 
@@ -409,41 +455,61 @@ def _load_watch_categories(raw_categories: Any) -> list[WatchCategory]:
     for index, raw in enumerate(raw_categories, start=1):
         if not isinstance(raw, dict):
             raise ConfigError(f"watch_categories entry {index} must be a table.")
-        category_ids = _string_list(raw.get("category_ids"))
-        category_urls = _string_list(raw.get("category_urls"))
-        extracted_ids: list[str] = []
-        media_types = _string_list(raw.get("media_types"))
-        filters = _dict_list(raw.get("filters"))
-        configured_sort_field = _optional_str(raw.get("sort_field"))
-        sort_field = configured_sort_field or DEFAULT_CATEGORY_SORT_FIELD
-        for url in category_urls:
-            extracted_ids.extend(extract_category_ids_from_url(url))
-            options = extract_category_options_from_url(url)
-            media_types.extend(options.media_types)
-            filters.extend(options.filters)
-            if options.sort_field and configured_sort_field is None:
-                sort_field = options.sort_field
-        merged_ids = _dedupe([*category_ids, *extracted_ids])
-        if not merged_ids:
-            raise ConfigError(
-                f"watch_categories entry {index} needs category_ids or category_urls with categories=."
-            )
-        keywords = _string_list(raw.get("keywords"))
-        if not keywords:
-            raise ConfigError(f"watch_categories entry {index} needs at least one keyword.")
-        categories.append(
-            WatchCategory(
-                category_ids=merged_ids,
-                category_urls=category_urls,
-                keywords=keywords,
-                description=_optional_str(raw.get("description")),
-                media_types=_dedupe(media_types),
-                filters=_dedupe_filters(filters),
-                sort_field=sort_field,
-                sort_order="DESC",
-            )
-        )
+        try:
+            categories.append(_load_watch_category(raw, index))
+        except ConfigError as exc:
+            raise ConfigError(f"watch_categories entry {index}: {exc}") from exc
     return categories
+
+
+def _load_watch_category(raw: dict[str, Any], index: int) -> WatchCategory:
+    category_ids = _string_list(raw.get("category_ids"))
+    category_urls = _string_list(raw.get("category_urls"))
+    merged_ids, thema_codes = resolve_watch_categories(category_urls, category_ids)
+    media_types = _string_list(raw.get("media_types"))
+    filters = _dict_list(raw.get("filters"))
+    sort_field = _optional_str(raw.get("sort_field", DEFAULT_CATEGORY_SORT_FIELD))
+    if sort_field not in (DEFAULT_CATEGORY_SORT_FIELD, "publicationDate"):
+        raise ConfigError(
+            f'sort_field must be "{DEFAULT_CATEGORY_SORT_FIELD}" or "publicationDate".'
+        )
+    conflicting_sort = False
+    for url in category_urls:
+        if urlparse(url).scheme == "http":
+            logger.warning("watch_categories entry %d: category URL should use HTTPS.", index)
+        options = extract_category_options_from_url(url)
+        media_types.extend(options.media_types)
+        filters.extend(options.filters)
+        if any(value != sort_field for value in options.sort_fields) or any(
+            value.lower() not in {"desc", "descending"} for value in options.sort_types
+        ):
+            conflicting_sort = True
+    if conflicting_sort:
+        logger.warning(
+            "watch_categories entry %d: ignoring conflicting URL sorting (sortField/sortType). "
+            "Using %s descending. Set sort_field in this watch to change the field.",
+            index, sort_field,
+        )
+    if thema_codes and any(item.get("field") == "themaCategories.id" for item in filters):
+        raise ConfigError("Use categoryId= without additional Thema filters.")
+    notify_unmatched = raw.get("notify_unmatched", True)
+    if not isinstance(notify_unmatched, bool):
+        raise ConfigError("notify_unmatched must be a boolean.")
+    keywords = _string_list(raw.get("keywords"))
+    if not keywords:
+        raise ConfigError("Watch needs at least one keyword.")
+    return WatchCategory(
+        category_ids=merged_ids,
+        thema_codes=thema_codes,
+        category_urls=category_urls,
+        keywords=keywords,
+        notify_unmatched=notify_unmatched,
+        description=_optional_str(raw.get("description")),
+        media_types=_dedupe(media_types),
+        filters=_dedupe_filters(filters),
+        sort_field=sort_field,
+        sort_order="DESC",
+    )
 
 
 def _validate_config_shape(data: dict[str, Any]) -> None:
@@ -487,8 +553,8 @@ def _validate_config_shape(data: dict[str, Any]) -> None:
 class CategoryUrlOptions:
     media_types: list[str]
     filters: list[dict[str, Any]]
-    sort_field: str | None
-    sort_order: str
+    sort_fields: list[str]
+    sort_types: list[str]
 
 
 FILTER_QUERY_FIELDS = {
@@ -514,8 +580,51 @@ FILTER_QUERY_ALIASES = {
 }
 
 
+def resolve_watch_categories(
+    urls: list[str], category_ids: list[str] | None = None
+) -> tuple[list[str], list[str]]:
+    """Validate a whole watch, including combinations across URLs."""
+    ids = list(category_ids or [])
+    codes: list[str] = []
+    has_thema_filter = False
+    for url in urls:
+        try:
+            parsed = urlparse(url)
+        except ValueError as exc:
+            raise ConfigError("Invalid category URL.") from exc
+        query = parse_qs(parsed.query, keep_blank_values=True)
+        if parsed.scheme not in {"https", "http"} or not parsed.hostname:
+            raise ConfigError("Use an HTTP or HTTPS category URL with a host.")
+        if "categoryId" in query:
+            if "categories" in query or any(
+                FILTER_QUERY_ALIASES.get(key, key) == "themaCategories.id" for key in query
+            ):
+                raise ConfigError("Ambiguous category URL. Use only categoryId=.")
+            for value in query["categoryId"]:
+                for part in value.split(","):
+                    code = part.strip()
+                    if not code.isascii() or not code.isalnum():
+                        raise ConfigError("Invalid categoryId= code.")
+                    codes.append(code)
+        elif "categories" in query:
+            ids.extend(extract_category_ids_from_url(url))
+        else:
+            options = extract_category_options_from_url(url)
+            if not (options.media_types or options.filters or options.sort_fields):
+                raise ConfigError("URL needs a category, supported filters or a sort field.")
+            if any(item["field"] == "themaCategories.id" for item in options.filters):
+                has_thema_filter = True
+    if codes and has_thema_filter:
+        raise ConfigError("Use categoryId= without additional Thema filters.")
+    if ids and codes:
+        raise ConfigError("Use separate watches for categoryId= and category_ids or categories=.")
+    if not ids and not codes:
+        raise ConfigError("A watch needs category_ids or category_urls with categories= or categoryId=.")
+    return _dedupe(ids), _dedupe(codes)
+
+
 def extract_category_ids_from_url(url: str) -> list[str]:
-    query = parse_qs(urlparse(url).query)
+    query = parse_qs(urlparse(url).query, keep_blank_values=True)
     values = query.get("categories")
     if not values:
         return []
@@ -524,17 +633,18 @@ def extract_category_ids_from_url(url: str) -> list[str]:
         try:
             parsed = json.loads(value)
         except json.JSONDecodeError as exc:
-            raise ConfigError(f"Invalid categories= JSON in category URL: {url}") from exc
-        if not isinstance(parsed, list):
-            raise ConfigError(f"Invalid categories= value in category URL: {url}")
-        ids.extend(str(item) for item in parsed if str(item).strip())
+            raise ConfigError("Invalid categories= JSON in category URL.") from exc
+        if not isinstance(parsed, list) or not parsed or not all(
+            isinstance(item, str) and item.strip() for item in parsed
+        ):
+            raise ConfigError("Expected a non-empty list of category IDs in categories=.")
+        ids.extend(item.strip() for item in parsed)
     return ids
 
 
 def extract_category_options_from_url(url: str) -> CategoryUrlOptions:
     query = parse_qs(urlparse(url).query)
     media_types = _split_query_values(query.get("mediaType", []))
-    sort_field = (query.get("sortField") or [None])[0]
     filters = []
     for key, values in query.items():
         field = FILTER_QUERY_ALIASES.get(key, key)
@@ -548,8 +658,8 @@ def extract_category_options_from_url(url: str) -> CategoryUrlOptions:
     return CategoryUrlOptions(
         media_types=media_types,
         filters=filters,
-        sort_field=sort_field,
-        sort_order="DESC",
+        sort_fields=query.get("sortField", []),
+        sort_types=query.get("sortType", []),
     )
 
 

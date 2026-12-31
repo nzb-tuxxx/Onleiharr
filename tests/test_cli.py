@@ -7,7 +7,9 @@ from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
+from uuid import uuid4
 
+import httpx2
 import onleiharr.cli as cli
 import pytest
 from onleiharr._vendor.onleihe import (
@@ -18,6 +20,7 @@ from onleiharr._vendor.onleihe import (
     ProductDetails,
     SearchResultPage,
 )
+from onleiharr._vendor.onleihe.parsers import parse_media_item
 from onleiharr.notifications import format_message, send_notification
 from onleiharr.cli import (
     WatchedMedia,
@@ -135,7 +138,7 @@ class FakeClient:
 
 
 def test_product_watch_expands_included_media_without_keyword_check():
-    media = fetch_product_watch_media(FakeClient(), "series-1")
+    _, media = fetch_product_watch_media(FakeClient(), "series-1")
 
     assert len(media) == 1
     assert media[0].product_id == "issue-1"
@@ -146,7 +149,7 @@ def test_product_watch_expands_included_media_without_keyword_check():
 
 
 def test_product_watch_resolves_single_issue_container_ids():
-    media = fetch_product_watch_media(FakeClient(), "issue-with-container")
+    _, media = fetch_product_watch_media(FakeClient(), "issue-with-container")
 
     assert [item.product_id for item in media] == ["issue-1"]
     assert media[0].source == "product:issue-with-container"
@@ -511,6 +514,7 @@ def test_fetch_all_watched_media_uses_global_keyword_match_mode():
 
     watch = WatchCategory(category_ids=["cat-1", "cat-2"], keywords=["test"])
     config = SimpleNamespace(
+        notification=NotificationConfig([], None, False),
         general=SimpleNamespace(
             watch_product_ids=[],
             watch_categories=[watch],
@@ -580,8 +584,8 @@ def test_run_loop_checks_maintenance_after_poll_error_and_retries(monkeypatch):
     )
     monkeypatch.setattr(cli, "login", lambda client, config: calls.append(("login", None)))
 
-    def fake_fetch_all_watched_media(client, config, *, log_summary=False):
-        calls.append(("fetch", log_summary))
+    def fake_fetch_all_watched_media(client, config):
+        calls.append(("fetch", None))
         errors = 1 if len([call for call in calls if call[0] == "fetch"]) == 1 else 0
         return cli.WatchPollResult(media=[], errors=errors)
 
@@ -589,7 +593,7 @@ def test_run_loop_checks_maintenance_after_poll_error_and_retries(monkeypatch):
 
     cli.run_loop(config, SimpleNamespace(test_notification=False, once=True))
 
-    assert calls == [("login", None), ("fetch", True), ("sleep", 300.0), ("fetch", True)]
+    assert calls == [("login", None), ("fetch", None), ("sleep", 300.0), ("fetch", None)]
     assert client.closed is True
 
 
@@ -635,15 +639,15 @@ def test_run_loop_retries_startup_error_during_maintenance(monkeypatch):
 
     monkeypatch.setattr(cli, "login", fake_login)
 
-    def fake_fetch_all_watched_media(client, config, *, log_summary=False):
-        calls.append(("fetch", log_summary))
+    def fake_fetch_all_watched_media(client, config):
+        calls.append(("fetch", None))
         return cli.WatchPollResult(media=[], errors=0)
 
     monkeypatch.setattr(cli, "fetch_all_watched_media", fake_fetch_all_watched_media)
 
     cli.run_loop(config, SimpleNamespace(test_notification=False, once=True))
 
-    assert calls == [("login", None), ("sleep", 300.0), ("login", None), ("fetch", True)]
+    assert calls == [("login", None), ("sleep", 300.0), ("login", None), ("fetch", None)]
     assert client.closed is True
 
 
@@ -673,7 +677,7 @@ def test_run_loop_recovers_upa_authentication_once(monkeypatch):
     monkeypatch.setattr(cli, "build_gourou_client", lambda config: None)
     monkeypatch.setattr(cli, "login", lambda client, config: calls.append("login"))
 
-    def fetch_media(client, config, *, log_summary=False):
+    def fetch_media(client, config):
         calls.append("fetch")
         if calls.count("fetch") == 1:
             raise OnleiheAuthError("refresh rejected", status_code=401)
@@ -713,7 +717,7 @@ def test_run_loop_upa_exits_after_one_recovery_attempt(monkeypatch):
     monkeypatch.setattr(cli, "build_gourou_client", lambda config: None)
     monkeypatch.setattr(cli, "login", lambda client, config: calls.append("login"))
 
-    def fetch_media(client, config, *, log_summary=False):
+    def fetch_media(client, config):
         calls.append("fetch")
         raise OnleiheAuthError("refresh rejected", status_code=401)
 
@@ -761,7 +765,7 @@ def test_run_loop_resets_auth_recovery_after_successful_cycle(monkeypatch):
         SimpleNamespace(monotonic=lambda: 0.0, sleep=lambda secs: None),
     )
 
-    def fetch_media(client, config, *, log_summary=False):
+    def fetch_media(client, config):
         calls.append("fetch")
         try:
             result = next(fetch_results)
@@ -934,14 +938,14 @@ def test_run_loop_keeps_healthy_watches_active_and_primes_recovered_watch(monkey
     )
     handled_ids: list[str] = []
 
-    def fetch_media(client, config, *, log_summary=False):
+    def fetch_media(client, config):
         try:
             return next(poll_results)
         except StopIteration:
             raise EndTestLoop from None
 
-    def handle_media(media, *args, **kwargs):
-        handled_ids.append(media.product_id)
+    def handle_media(pending, *args, **kwargs):
+        handled_ids.append(pending.media.product_id)
         return "handled", None
 
     config = SimpleNamespace(
@@ -999,7 +1003,7 @@ def test_run_loop_retries_transient_media_handling_error(monkeypatch):
     )
     attempts = 0
 
-    def fetch_media(client, config, *, log_summary=False):
+    def fetch_media(client, config):
         try:
             return next(poll_results)
         except StopIteration:
@@ -1009,7 +1013,7 @@ def test_run_loop_retries_transient_media_handling_error(monkeypatch):
         nonlocal attempts
         attempts += 1
         if attempts == 1:
-            raise OnleiheAPIError("transient failure")
+            raise OnleiheAPIError("transient rejection", status_code=409)
         return "handled", None
 
     config = SimpleNamespace(
@@ -1032,7 +1036,7 @@ def test_run_loop_retries_transient_media_handling_error(monkeypatch):
     monkeypatch.setattr(
         cli,
         "time",
-        SimpleNamespace(monotonic=lambda: 0.0, sleep=lambda secs: None),
+        SimpleNamespace(monotonic=Mock(side_effect=[0, 900]), sleep=lambda secs: None),
     )
 
     with pytest.raises(EndTestLoop):
@@ -1065,21 +1069,21 @@ def test_run_loop_retries_notification_without_repeating_lend(monkeypatch):
     lend_attempts = 0
     notification_results = iter([False, True])
 
-    def fetch_media(client, config, *, log_summary=False):
+    def fetch_media(client, config):
         try:
             return next(poll_results)
         except StopIteration:
             raise EndTestLoop from None
 
     def handle_media(
-        media,
+        pending,
         client,
-        config,
         gourou_client,
         rented_media_ids,
         downloaded_media_ids,
     ):
         nonlocal lend_attempts
+        media = pending.media
         if media.product_id in rented_media_ids:
             return "already handled this run", None
         lend_attempts += 1
@@ -1131,6 +1135,25 @@ def test_matches_filter_uses_title_subtitle_and_authors():
     assert not matches_filter(item, ["python"])
 
 
+@pytest.mark.parametrize("mode", ["contains", "word_start"])
+@pytest.mark.parametrize(
+    ("title", "subtitle", "authors", "keyword"),
+    [
+        ("c´t 01/2027", None, [], "C'T"),
+        ("Zeitschrift", "Sonderheft c't", [], "c’t"),
+        ("Roman", None, ["Jane O’Connor"], "o'connor"),
+        ("Roman", None, ["Jane O'Connor"], "O´Connor"),
+    ],
+)
+def test_keyword_apostrophes(
+    mode: str, title: str, subtitle: str | None, authors: list[str], keyword: str
+) -> None:
+    item = MediaItem("book", "book", title, subtitle, "E_BOOK", authors=authors)
+    assert matches_filter(item, [keyword], mode=mode)
+    assert not matches_filter(item, ["ct", "oconnor"], mode=mode)
+    assert (item.title, item.subtitle, item.authors) == (title, subtitle, authors)
+
+
 @pytest.mark.parametrize(
     ("title", "subtitle", "keyword"),
     [
@@ -1139,6 +1162,7 @@ def test_matches_filter_uses_title_subtitle_and_authors():
         ("African Comfort Food", "Authentisches Streetfood", "etf"),
         ("cafe\N{COMBINING ACUTE ACCENT}test", None, "test"),
         ("İtest", None, "test"),
+        ("abc´t", None, "c't"),
     ],
 )
 def test_word_start_mode_rejects_keyword_inside_word(title, subtitle, keyword):
@@ -1200,9 +1224,8 @@ def test_available_media_reserves_when_lend_fails_because_unavailable():
     client = Client()
     handled_ids: set[str] = set()
     message, download_path = maybe_lend_or_reserve(
-        watched_media(product_id="book-1", available=True),
+        cli.PendingAction(watched_media(product_id="book-1", available=True)),
         client,  # type: ignore[arg-type]
-        config=None,  # type: ignore[arg-type]
         gourou_client=None,
         rented_media_ids=handled_ids,
         downloaded_media_ids=set(),
@@ -1236,9 +1259,8 @@ def test_available_media_does_not_reserve_during_maintenance():
 
     with pytest.raises(cli.MaintenanceDetectedError):
         maybe_lend_or_reserve(
-            watched_media(product_id="book-1", available=True),
+            cli.PendingAction(watched_media(product_id="book-1", available=True)),
             client,  # type: ignore[arg-type]
-            config=None,  # type: ignore[arg-type]
             gourou_client=None,
             rented_media_ids=set(),
             downloaded_media_ids=set(),
@@ -1262,9 +1284,8 @@ def test_any_lend_api_error_checks_maintenance():
 
     with pytest.raises(cli.MaintenanceDetectedError):
         maybe_lend_or_reserve(
-            watched_media(product_id="book-1", available=True),
+            cli.PendingAction(watched_media(product_id="book-1", available=True)),
             client,  # type: ignore[arg-type]
-            config=None,  # type: ignore[arg-type]
             gourou_client=None,
             rented_media_ids=set(),
             downloaded_media_ids=set(),
@@ -1290,9 +1311,8 @@ def test_available_media_does_not_reserve_after_auth_lend_error():
 
     try:
         maybe_lend_or_reserve(
-            watched_media(product_id="book-1", available=True),
+            cli.PendingAction(watched_media(product_id="book-1", available=True)),
             client,  # type: ignore[arg-type]
-            config=None,  # type: ignore[arg-type]
             gourou_client=None,
             rented_media_ids=set(),
             downloaded_media_ids=set(),
@@ -2172,3 +2192,721 @@ def test_automated_session_saved_once_and_reused(
     assert (
         cli.load_session(oidc_config.credentials.session_path).access_token == "renewed"
     )
+
+
+@pytest.mark.parametrize("available", [True, False])
+@pytest.mark.parametrize("limit", [1, 3])
+def test_watch_rejections_are_bounded(
+    watcher: Mock, oidc_config: AppConfig, monkeypatch: pytest.MonkeyPatch,
+    available: bool, limit: int,
+) -> None:
+    oidc_config.general.max_action_attempts = limit
+    media = watched_media(product_id="book", available=available)
+    action = watcher.lend if available else watcher.reserve
+    action.side_effect = OnleiheAPIError("private", status_code=409)
+    clock = Mock(return_value=0)
+    monkeypatch.setattr(cli.time, "monotonic", clock)
+    notify = Mock(return_value=True)
+    monkeypatch.setattr(cli, "notify", notify)
+    pending = cli.PendingAction(media)
+    for now, attempts in [(0, 1), (899, 1), (900, 2), (4499, 2), (4500, 3)]:
+        clock.return_value = now
+        done = cli.process_watch_action(
+            pending, watcher, oidc_config, None, None, set(), set(), listed=True
+        )
+        assert action.call_count == attempts
+        assert done == (attempts == limit)
+        if done:
+            break
+    assert notify.call_count == (1 if limit == 1 else 2)
+    assert "private" not in str(notify.call_args_list)
+    assert "check manually" in notify.call_args.args[4]
+
+
+@pytest.mark.parametrize("confirmed", [True, False])
+def test_uncertain_action_only_retries_delivery(
+    watcher: Mock, oidc_config: AppConfig, monkeypatch: pytest.MonkeyPatch, confirmed: bool
+) -> None:
+    item = watched_media(product_id="book", available=True)
+    watcher.lend.side_effect = OnleiheAPIError("timeout")
+    watcher.get_my_media_items.return_value = [
+        SimpleNamespace(product_id="book", lend_id="loan", acsm_url=None)
+    ] if confirmed else []
+    notify = Mock(side_effect=[False, True])
+    monkeypatch.setattr(cli, "notify", notify)
+    pending = cli.PendingAction(item)
+    args = (pending, watcher, oidc_config, None, None, set(), set())
+    checks = 1 if confirmed else 3
+    for _ in range(checks):
+        notify.assert_not_called()
+        assert not cli.process_watch_action(*args, listed=True)
+    assert cli.process_watch_action(*args, listed=False)
+    watcher.lend.assert_called_once()
+    assert watcher.get_my_media_items.call_count == checks
+    assert notify.call_args_list[0] == notify.call_args_list[1]
+    assert ("confirmed" if confirmed else "check manually") in notify.call_args.args[4]
+
+
+def test_retry_success_preserves_download_on_delivery_failure(
+    watcher: Mock, oidc_config: AppConfig, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    path = tmp_path / "book.epub"
+    action = Mock(side_effect=[OnleiheAPIError("busy", status_code=409), ("lent", path)])
+    monkeypatch.setattr(cli, "maybe_lend_or_reserve", action)
+    monkeypatch.setattr(cli.time, "monotonic", Mock(side_effect=[0, 900]))
+    notify = Mock(side_effect=[True, False, True])
+    monkeypatch.setattr(cli, "notify", notify)
+    pending = cli.PendingAction(watched_media(product_id="book", available=True))
+    args = (pending, watcher, oidc_config, None, None, set(), set())
+    assert not cli.process_watch_action(*args, listed=True)
+    assert not cli.process_watch_action(*args, listed=True)
+    assert cli.process_watch_action(*args, listed=True)
+    assert action.call_count == 2
+    assert "will retry" in notify.call_args_list[0].args[4]
+    assert notify.call_args_list[1] == notify.call_args_list[2]
+    assert notify.call_args.args[4:] == ("lent", path)
+
+
+@pytest.mark.parametrize("available", [True, False])
+@pytest.mark.parametrize(
+    "failure",
+    ["refresh", "refresh_401", "connect", "connect_timeout", "pool", "read", "write", "server"],
+)
+def test_retry_depends_on_submission(
+    available: bool, failure: str, oidc_config: AppConfig, monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    requests: list[str] = []
+    errors = {
+        "connect": httpx2.ConnectError,
+        "connect_timeout": httpx2.ConnectTimeout,
+        "pool": httpx2.PoolTimeout,
+        "read": httpx2.ReadTimeout,
+        "write": httpx2.WriteTimeout,
+    }
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request.url.path)
+        if request.url.path.endswith("/refresh"):
+            if failure == "refresh":
+                raise httpx2.ReadTimeout("refresh timeout")
+            return httpx2.Response(503)
+        if failure == "refresh_401":
+            return httpx2.Response(401)
+        if failure in errors:
+            raise errors[failure]("transport error")
+        return httpx2.Response(503)
+
+    with httpx2.Client(transport=httpx2.MockTransport(handler)) as transport:
+        client = cli.OnleiheClient(onleihe_id="oid", library_id="lid", client=transport)
+        client.session = cli.SessionState(
+            access_token="dummy", refresh_token="dummy", user_id="uid",
+            expires_at=1 if failure == "refresh" else None,
+        )
+        check = Mock(return_value=[])
+        monkeypatch.setattr(client, "get_my_media_items", check)
+        monkeypatch.setattr(client, "maintenance_active", Mock(return_value=False))
+        monkeypatch.setattr(cli, "notify", Mock(return_value=True))
+        pending = cli.PendingAction(watched_media(product_id="book", available=available))
+        args = (pending, client, oidc_config, None, None, set(), set())
+        settled = cli.process_watch_action(*args, listed=True)
+        assert len(requests) == (2 if failure == "refresh_401" else 1)
+        if failure in errors:
+            assert errors[failure].__name__ in caplog.text
+            assert "HTTP None" not in caplog.text
+            assert "transport error" not in caplog.text
+        if failure in {"read", "write", "server"}:
+            checks = 3 if available else 1
+            for _ in range(checks - 1):
+                assert not settled
+                settled = cli.process_watch_action(*args, listed=False)
+            assert settled
+            assert check.call_count == checks
+            assert len(requests) == 1
+            assert pending.retry_at is None
+        else:
+            assert not settled
+            check.assert_not_called()
+            assert pending.retry_at is not None
+            client.session.expires_at = None
+            action = Mock(return_value={})
+            monkeypatch.setattr(client, "lend" if available else "reserve", action)
+            monkeypatch.setattr(cli.time, "monotonic", Mock(return_value=pending.retry_at))
+            assert cli.process_watch_action(*args, listed=True)
+            action.assert_called_once_with("book")
+
+
+def test_auth_recovery_after_accepted_lend_only_checks_account(
+    watcher: Mock, oidc_config: AppConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    media = watched_media(product_id="book", available=True)
+    expired = OnleiheAuthError("expired")
+    expired.after_lend = True
+    watcher.lend.side_effect = expired
+    watcher.get_my_media_items.return_value = []
+    cli.fetch_all_watched_media.side_effect = [
+        cli.WatchPollResult([], successful_sources={"test"}),
+        cli.WatchPollResult([media]),
+        *[cli.WatchPollResult([])] * 3,
+        KeyboardInterrupt,
+    ]
+    notify = Mock(return_value=True)
+    monkeypatch.setattr(cli, "notify", notify)
+    with pytest.raises(KeyboardInterrupt):
+        cli.run_loop(oidc_config, SimpleNamespace(test_notification=False, once=False))
+    watcher.lend.assert_called_once()
+    assert watcher.get_my_media_items.call_count == 3
+    cli.external_login_automated.assert_called_once()
+    assert "check manually" in notify.call_args.args[4]
+
+
+def test_thema_hierarchy_preserves_filters_and_keyword_matching(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    watch = WatchCategory(
+        category_ids=[], thema_codes=["U", "F"], keywords=["python"],
+        media_types=["E_MAGAZINE"], filters=[{"field": "language", "values": ["ger"]}],
+    )
+    with cli.OnleiheClient(onleihe_id="oid") as client:
+        client.session = cli.SessionState(access_token="dummy")
+        post = Mock(return_value={"content": [
+            {"product": {"id": "1", "title": "Python", "mediaType": "E_MAGAZINE"}},
+            {"product": {"id": "2", "title": "Other", "mediaType": "E_MAGAZINE"}},
+        ]})
+        monkeypatch.setattr(client, "_post", post)
+        result = fetch_category_watch_media(client, watch)
+        assert [media.product_id for media in result.media] == ["1"]
+        body = post.call_args.kwargs["json"]
+        assert body["size"] == 50
+        assert body["sort"] == [{"field": watch.sort_field, "order": "DESC"}]
+        assert body["postFilters"] == [
+            {"field": "themaCategories.id", "values": ["U", "F"], "type": "HIERARCHY", "operator": "OR"},
+            {"field": "mediaType", "values": ["E_MAGAZINE"]},
+            {"field": "language", "values": ["ger"]},
+        ]
+        with pytest.raises(ValueError):
+            client.search_thema_categories([], sort=[], post_filters=[])
+        post.assert_called_once()
+
+
+def test_unconfirmed_job_checks_account_before_reporting(
+    watcher: Mock, oidc_config: AppConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    watcher.lend.return_value = {"lend_unconfirmed": True}
+    watcher.get_my_media_items.return_value = []
+    notify = Mock(return_value=True)
+    monkeypatch.setattr(cli, "notify", notify)
+    pending = cli.PendingAction(watched_media(product_id="book", available=True))
+    args = (pending, watcher, oidc_config, None, None, set(), set())
+    for _ in range(2):
+        assert not cli.process_watch_action(*args, listed=True)
+        notify.assert_not_called()
+    assert cli.process_watch_action(*args, listed=True)
+    watcher.lend.assert_called_once()
+    assert watcher.get_my_media_items.call_count == 3
+    watcher.reserve.assert_not_called()
+    assert "outcome unknown" in notify.call_args.args[4]
+
+
+def test_undelivered_notice_survives_another_rejection(
+    watcher: Mock, oidc_config: AppConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    watcher.reserve.side_effect = OnleiheAPIError("rejected", status_code=409)
+    monkeypatch.setattr(cli.time, "monotonic", Mock(side_effect=[0, 900, 900, 1000]))
+    notify = Mock(side_effect=[False, True])
+    monkeypatch.setattr(cli, "notify", notify)
+    pending = cli.PendingAction(watched_media(product_id="book", available=False))
+    args = (pending, watcher, oidc_config, None, None, set(), set())
+    for _ in range(3):
+        assert not cli.process_watch_action(*args, listed=True)
+    assert watcher.reserve.call_count == 2
+    assert notify.call_count == 2
+    assert notify.call_args_list[0] == notify.call_args_list[1]
+
+
+@pytest.mark.parametrize("interrupt", ["auth", "maintenance"])
+def test_retry_notice_survives_recovery(
+    watcher: Mock, oidc_config: AppConfig, monkeypatch: pytest.MonkeyPatch, interrupt: str
+) -> None:
+    rejected = OnleiheAPIError("limit", status_code=409)
+    interruption = OnleiheAuthError("expired") if interrupt == "auth" else rejected
+    watcher.reserve.side_effect = [rejected, interruption, rejected, {}]
+    if interrupt == "maintenance":
+        watcher.maintenance_active.side_effect = [False, True, False]
+    clock = Mock(return_value=0)
+    monkeypatch.setattr(cli.time, "monotonic", clock)
+    notify = Mock(side_effect=[False, True, True])
+    monkeypatch.setattr(cli, "notify", notify)
+    pending = cli.PendingAction(watched_media(product_id="book", available=False))
+    args = (pending, watcher, oidc_config, None, None, set(), set())
+    assert not cli.process_watch_action(*args, listed=True)
+    clock.return_value = 900
+    with pytest.raises(OnleiheAuthError if interrupt == "auth" else cli.MaintenanceDetectedError):
+        cli.process_watch_action(*args, listed=True)
+    assert pending.failures == 1
+    assert not cli.process_watch_action(*args, listed=True)
+    assert pending.failures == 2
+    assert notify.call_count == 2
+    assert notify.call_args_list[0] == notify.call_args_list[1]
+    clock.return_value = 4500
+    assert cli.process_watch_action(*args, listed=True)
+    assert "auto reserved" in notify.call_args.args[4]
+    assert watcher.reserve.call_count == 4
+
+
+@pytest.mark.parametrize("enabled, allowed", [(False, True), (True, False), (True, True)])
+@pytest.mark.parametrize("thema", [False, True])
+def test_unmatched_category_filter(
+    oidc_config: AppConfig, enabled: bool, allowed: bool, thema: bool
+) -> None:
+    client = Mock(host=FakeClient.host)
+    page = FakeClient().search_media(raw_body={})
+    client.search_thema_categories.return_value = page
+    client.build_category_search_body.return_value = {}
+    client.search_media.return_value = page
+    oidc_config.general.watch_categories = [
+        WatchCategory(
+            category_ids=[] if thema else ["cat"],
+            thema_codes=["WT"] if thema else [],
+            keywords=["Python"],
+            notify_unmatched=allowed,
+        )
+    ]
+    oidc_config.notification.events = frozenset({"unmatched_media"} if enabled else set())
+    result = fetch_all_watched_media(client, oidc_config)
+    assert [m.product_id for m in result.media] == ["book-1", "audio-1"]
+    expected = ["book-2"] if enabled and allowed else []
+    assert [m.product_id for m in result.unmatched] == expected
+    assert all(not m.keyword_matched for m in result.unmatched)
+
+
+@pytest.mark.parametrize("available", [True, False])
+def test_unmatched_delivery_is_independent_of_actions(
+    watcher: Mock, oidc_config: AppConfig, monkeypatch: pytest.MonkeyPatch, available: bool
+) -> None:
+    oidc_config.notification.events = frozenset({"unmatched_media"})
+    target = Mock()
+    target.notify.side_effect = [False, True]
+    monkeypatch.setattr(cli, "build_apprise", lambda config: target)
+    download = Mock()
+    monkeypatch.setattr(cli, "download_acsm_with_gourou", download)
+    item = replace(
+        watched_media(product_id="book", available=available),
+        keyword_required=True, keyword_matched=False, media_type="E_BOOK",
+    )
+    old = replace(item, product_id="old", title="Old")
+    other = replace(item, source="other")
+    sources = frozenset({"test", "other"})
+    cli.fetch_all_watched_media.side_effect = [
+        cli.WatchPollResult([], successful_sources=sources, unmatched=[old]),
+        cli.WatchPollResult([], successful_sources=sources, unmatched=[old, item, other]),
+        cli.WatchPollResult([], successful_sources=sources),
+        cli.WatchPollResult([], successful_sources=sources, unmatched=[item]),
+        KeyboardInterrupt,
+    ]
+    with pytest.raises(KeyboardInterrupt):
+        cli.run_loop(oidc_config, SimpleNamespace(test_notification=False, once=False))
+    assert target.notify.call_count == 2
+    assert target.notify.call_args_list[0] == target.notify.call_args_list[1]
+    body = target.notify.call_args.kwargs["body"]
+    assert item.title in body and cli.availability_text(item) in body
+    watcher.lend.assert_not_called()
+    watcher.reserve.assert_not_called()
+    download.assert_not_called()
+
+
+@pytest.mark.parametrize("product", [False, True])
+@pytest.mark.parametrize("send_match", [False, True])
+def test_match_supersedes_unmatched_delivery(
+    watcher: Mock, oidc_config: AppConfig, monkeypatch: pytest.MonkeyPatch,
+    product: bool, send_match: bool,
+) -> None:
+    oidc_config.notification.events = frozenset(
+        {"unmatched_media", "new_media"} if send_match else {"unmatched_media"}
+    )
+    target = Mock()
+    monkeypatch.setattr(cli, "build_apprise", lambda config: target)
+    match = replace(watched_media(product_id="book", available=True), keyword_required=not product)
+    other = replace(match, source="other", keyword_required=True, keyword_matched=False)
+    sources = frozenset({"test", "other"})
+    watcher.lend.return_value = {}
+    cli.fetch_all_watched_media.side_effect = [
+        cli.WatchPollResult([], successful_sources=sources),
+        cli.WatchPollResult([match], successful_sources=sources, unmatched=[other]),
+        cli.WatchPollResult([], successful_sources=sources, unmatched=[other]),
+        KeyboardInterrupt,
+    ]
+    with pytest.raises(KeyboardInterrupt):
+        cli.run_loop(oidc_config, SimpleNamespace(test_notification=False, once=False))
+    watcher.lend.assert_called_once_with("book")
+    assert target.notify.call_count == int(send_match)
+    if send_match:
+        assert "auto lent" in target.notify.call_args.kwargs["body"]
+
+
+def test_unmatched_notice_does_not_block_later_keyword_match(
+    oidc_config: AppConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = Mock(host=FakeClient.host)
+    client.maintenance_active.return_value = False
+    client.build_category_search_body.return_value = {}
+    client.lend.return_value = {}
+    target = Mock()
+    monkeypatch.setattr(cli, "create_onleihe_client", lambda config: client)
+    monkeypatch.setattr(cli, "login", Mock())
+    monkeypatch.setattr(cli, "build_gourou_client", lambda config: None)
+    monkeypatch.setattr(cli, "build_apprise", lambda config: target)
+    monkeypatch.setattr(cli.time, "sleep", Mock())
+    oidc_config.external_auth.auto_login = False
+    oidc_config.notification.events = frozenset({"new_media", "unmatched_media"})
+    oidc_config.general.watch_categories = [WatchCategory(category_ids=["cat"], keywords=["Japan"])]
+    old = MediaItem("old", "old", "Old", None, "E_AUDIO")
+    item = MediaItem("id", "id", "Travel", None, "E_AUDIO", availability={"isAvailable": True})
+    client.search_media.side_effect = [
+        OnleiheAPIError("temporary"),
+        SearchResultPage(items=[old]),
+        SearchResultPage(items=[old, item]),
+        SearchResultPage(items=[replace(item, subtitle="Japan")]),
+        SearchResultPage(items=[item]),
+        KeyboardInterrupt,
+    ]
+    with pytest.raises(KeyboardInterrupt):
+        cli.run_loop(oidc_config, SimpleNamespace(test_notification=False, once=False))
+    client.lend.assert_called_once_with("id")
+    client.reserve.assert_not_called()
+    messages = [call.kwargs["body"] for call in target.notify.call_args_list]
+    assert len(messages) == 2
+    assert "Travel" in messages[0] and "available" in messages[0]
+    assert "Japan" in messages[1] and "auto lent" in messages[1]
+
+
+@pytest.mark.parametrize("checks", [2, 3])
+def test_delayed_loan_confirmation_after_title_disappears(
+    watcher: Mock, oidc_config: AppConfig, monkeypatch: pytest.MonkeyPatch, checks: int
+) -> None:
+    watcher.lend.side_effect = OnleiheAPIError("timeout")
+    loan = SimpleNamespace(product_id="book", lend_id="loan", acsm_url=None)
+    watcher.get_my_media_items.side_effect = [OnleiheAPIError("temporary")] + [
+        [] for _ in range(checks - 2)
+    ] + [[loan]]
+    media = watched_media(product_id="book", available=True)
+    cli.fetch_all_watched_media.side_effect = [
+        cli.WatchPollResult([], successful_sources={"test"}),
+        cli.WatchPollResult([media]),
+        *[cli.WatchPollResult([])] * 3,
+        KeyboardInterrupt,
+    ]
+    notify = Mock(return_value=True)
+    monkeypatch.setattr(cli, "notify", notify)
+    with pytest.raises(KeyboardInterrupt):
+        cli.run_loop(oidc_config, SimpleNamespace(test_notification=False, once=False))
+    watcher.lend.assert_called_once_with("book")
+    watcher.reserve.assert_not_called()
+    assert watcher.get_my_media_items.call_count == checks
+    notify.assert_called_once()
+    assert "confirmed" in notify.call_args.args[4]
+
+
+def test_uncertain_fallback_reservation_gets_one_check(
+    watcher: Mock, oidc_config: AppConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    watcher.lend.side_effect = OnleiheAPIError(
+        "gone", status_code=409, payload={"messageId": "no-available-licences"}
+    )
+    watcher.reserve.side_effect = OnleiheAPIError("timeout")
+    watcher.get_my_media_items.return_value = []
+    notify = Mock(return_value=True)
+    monkeypatch.setattr(cli, "notify", notify)
+    pending = cli.PendingAction(watched_media(product_id="book", available=True))
+    assert cli.process_watch_action(
+        pending, watcher, oidc_config, None, None, set(), set(), listed=True
+    )
+    watcher.lend.assert_called_once_with("book")
+    watcher.reserve.assert_called_once_with("book")
+    watcher.get_my_media_items.assert_called_once()
+    assert pending.action == "reserve"
+    assert "check manually" in notify.call_args.args[4]
+
+
+@pytest.mark.parametrize("maintenance", [True, False])
+def test_interrupted_account_check_preserves_budget(
+    watcher: Mock, oidc_config: AppConfig, monkeypatch: pytest.MonkeyPatch, maintenance: bool
+) -> None:
+    watcher.lend.side_effect = OnleiheAPIError("timeout")
+    if maintenance:
+        watcher.maintenance_active.side_effect = [False, False, True]
+        failure = OnleiheAPIError("maintenance")
+    else:
+        failure = OnleiheAuthError("expired")
+    watcher.get_my_media_items.side_effect = [[], failure, [], []]
+    notify = Mock(return_value=True)
+    monkeypatch.setattr(cli, "notify", notify)
+    pending = cli.PendingAction(watched_media(product_id="book", available=True))
+    args = (pending, watcher, oidc_config, None, None, set(), set())
+    assert not cli.process_watch_action(*args, listed=True)
+    with pytest.raises(cli.MaintenanceDetectedError if maintenance else OnleiheAuthError):
+        cli.process_watch_action(*args, listed=True)
+    assert pending.checks == 1
+    assert not cli.process_watch_action(*args, listed=True)
+    notify.assert_not_called()
+    assert cli.process_watch_action(*args, listed=True)
+    notify.assert_called_once()
+    watcher.lend.assert_called_once()
+
+
+def test_rejection_diagnostics_are_redacted_for_apprise(
+    watcher: Mock, oidc_config: AppConfig, monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    watcher.lend.side_effect = OnleiheAPIError(
+        "private server text", status_code=409,
+        payload={"messageId": "limit-reached", "token": "private token"},
+    )
+    target = Mock()
+    monkeypatch.setattr(cli, "notify", Mock(return_value=True))
+    pending = cli.PendingAction(watched_media(product_id="book", available=True))
+    with cli.forward_logs(target, "ERROR"):
+        assert not cli.process_watch_action(
+            pending, watcher, oidc_config, None, None, set(), set(), listed=True
+        )
+    assert "Auto lend for 'Test Book' (attempt 1/3)" in caplog.text
+    assert "HTTP 409, messageId limit-reached" in caplog.text
+    assert "private" not in caplog.text
+    assert "Traceback" not in caplog.text
+    target.notify.assert_called_once()
+    body = target.notify.call_args.kwargs["body"]
+    assert "409" in body and "1/3" in body
+    assert all(value not in body for value in ("Test Book", "limit-reached", "private"))
+
+
+@pytest.mark.parametrize("checking", [False, True])
+def test_unexpected_failure_logs_only_safe_frame_locations(
+    watcher: Mock, oidc_config: AppConfig, monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture, checking: bool,
+) -> None:
+    def fail_with_secret(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("https://example.org/private?token=secret")
+
+    if checking:
+        watcher.reserve.side_effect = OnleiheAPIError("private")
+        watcher.get_my_media_items.side_effect = fail_with_secret
+    else:
+        watcher.reserve.side_effect = fail_with_secret
+    monkeypatch.setattr(cli, "notify", Mock(return_value=True))
+    pending = cli.PendingAction(watched_media(product_id="book", available=False))
+    assert cli.process_watch_action(
+        pending, watcher, oidc_config, None, None, set(), set(), listed=True
+    )
+    assert "reserve" in caplog.text and "Test Book" in caplog.text
+    assert "RuntimeError" in caplog.text and "fail_with_secret" in caplog.text
+    assert "private" not in caplog.text and "token=secret" not in caplog.text
+    assert "HTTP None" not in caplog.text
+    assert ("My Media check 1/1" if checking else "attempt 1/3") in caplog.text
+
+
+def stock_item(timestamp: object, title: str | None = None) -> MediaItem:
+    return parse_media_item(
+        {
+            "productId": uuid4().hex,
+            "product": {"title": title or uuid4().hex, "mediaType": "E_BOOK"},
+            "lastInStockDate": timestamp,
+            "status": {"availabilityInformation": {"isAvailable": True}},
+        }
+    )
+
+
+@pytest.mark.parametrize("matched", [False, True])
+def test_old_title_entering_slot_50_is_not_new(
+    watcher: Mock, oidc_config: AppConfig, monkeypatch: pytest.MonkeyPatch, matched: bool
+) -> None:
+    monkeypatch.setattr(cli, "fetch_all_watched_media", fetch_all_watched_media)
+    notify = Mock(return_value=True)
+    monkeypatch.setattr(cli, "notify", notify)
+    watcher.host = FakeClient.host
+    watcher.build_category_search_body.return_value = {}
+    watcher.lend.return_value = {}
+    keyword = uuid4().hex
+    oidc_config.general.watch_categories = [
+        WatchCategory(category_ids=[uuid4().hex], keywords=[keyword])
+    ]
+    oidc_config.notification.events = frozenset({"new_media"} if matched else {"unmatched_media"})
+    title = keyword if matched else None
+    newest = "2021-03-10T12:00:00Z"
+    older = "2021-02-01T12:00:00Z"
+    initial = [stock_item(newest)] + [stock_item(older) for _ in range(49)]
+    shifted = initial[:-1] + [stock_item(older, title)]
+    arrivals = [
+        stock_item("2021-03-12T12:00:00Z", title),
+        stock_item("2021-03-11T12:00:00Z", title),  # Indexed late.
+        stock_item("2021-03-10T13:00:00+01:00", title),  # Same instant as newest.
+    ]
+    watcher.search_media.side_effect = [
+        OnleiheAPIError("temporary"),
+        SearchResultPage(items=initial),
+        SearchResultPage(items=shifted),
+        *(SearchResultPage(items=[item]) for item in arrivals),
+        KeyboardInterrupt,
+    ]
+    with pytest.raises(KeyboardInterrupt):
+        cli.run_loop(oidc_config, SimpleNamespace(test_notification=False, once=False))
+    expected = [item.product_id for item in arrivals]
+    assert [call.args[3].product_id for call in notify.call_args_list] == expected
+    assert [call.args[0] for call in watcher.lend.call_args_list] == (expected if matched else [])
+    watcher.reserve.assert_not_called()
+
+
+@pytest.mark.parametrize("missing", [None, "invalid", "2021-03-01", 123])
+def test_stock_filter_respects_source_missing_dates_and_retries(
+    oidc_config: AppConfig, missing: object
+) -> None:
+    client = Mock(host=FakeClient.host)
+    client.build_category_search_body.return_value = {}
+    title = uuid4().hex
+    oidc_config.general.watch_categories = [
+        WatchCategory(category_ids=[uuid4().hex], keywords=[title]),
+        WatchCategory(category_ids=[uuid4().hex], keywords=[title], sort_field="publicationDate"),
+        WatchCategory(category_ids=[], thema_codes=[uuid4().hex], keywords=[title]),
+    ]
+    recent = stock_item("2021-03-10T12:00:00Z", title)
+    old = stock_item("2021-02-01T12:00:00Z", title)
+    unknown = stock_item(missing, title)
+    assert unknown.last_in_stock is None
+    client.search_media.return_value = SearchResultPage(items=[recent])
+    client.search_thema_categories.return_value = SearchResultPage(items=[old])
+    first = fetch_all_watched_media(client, oidc_config)
+    baselines = {}
+    cli.filter_category_backfill(first, baselines, set(), {})
+    assert len(baselines) == 2
+
+    client.search_media.return_value = SearchResultPage(items=[old, unknown])
+    client.search_thema_categories.return_value = SearchResultPage(items=[old])
+    poll = fetch_all_watched_media(client, oidc_config)
+    primed = set(first.successful_sources)
+    filtered = cli.filter_category_backfill(poll, baselines, primed, {})
+    assert filtered.media == poll.media[1:]
+    pending = {poll.media[0].product_id: cli.PendingAction(poll.media[0])}
+    assert cli.filter_category_backfill(poll, baselines, primed, pending).media == poll.media
+
+
+@pytest.mark.parametrize("interrupt", ["auth", "maintenance"])
+def test_interrupted_submission_uses_latest_availability(
+    watcher: Mock, oidc_config: AppConfig, monkeypatch: pytest.MonkeyPatch, interrupt: str
+) -> None:
+    media = replace(watched_media(product_id=uuid4().hex, available=False), title=uuid4().hex)
+    available = replace(media, available=True)
+    if interrupt == "auth":
+        watcher.reserve.side_effect = OnleiheAuthError("expired")
+    else:
+        watcher.reserve.side_effect = cli.MaintenanceDetectedError("maintenance")
+    watcher.lend.return_value = {}
+    cli.fetch_all_watched_media.side_effect = [
+        cli.WatchPollResult([], successful_sources={media.source}),
+        cli.WatchPollResult([media]),
+        cli.WatchPollResult([available]),
+        cli.WatchPollResult([media]),
+        KeyboardInterrupt,
+    ]
+    notify = Mock(side_effect=[False, True])
+    monkeypatch.setattr(cli, "notify", notify)
+    with pytest.raises(KeyboardInterrupt):
+        cli.run_loop(oidc_config, SimpleNamespace(test_notification=False, once=False))
+    watcher.reserve.assert_called_once_with(media.product_id)
+    watcher.lend.assert_called_once_with(media.product_id)
+    assert [call.args[3] for call in notify.call_args_list] == [available, available]
+
+
+@pytest.mark.parametrize("lookup", [False, True])
+def test_reconciled_loan_download_survives_delivery_retry(
+    watcher: Mock,
+    oidc_config: AppConfig,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    lookup: bool,
+) -> None:
+    media = replace(
+        watched_media(product_id=uuid4().hex, available=True),
+        title=uuid4().hex,
+        media_type="E_BOOK",
+    )
+    url = f"https://example.invalid/{uuid4().hex}"
+    loan = MediaItem(
+        id=media.product_id,
+        product_id=media.product_id,
+        title=media.title,
+        subtitle=None,
+        media_type=media.media_type,
+        lend_id=uuid4().hex,
+        acsm_url=None if lookup else url,
+    )
+    watcher.lend.side_effect = OnleiheAPIError("timeout")
+    watcher.get_my_media_items.side_effect = [[], [], [loan]]
+    path = tmp_path / f"{uuid4().hex}.epub"
+    download = Mock(return_value=(True, path))
+    notify = Mock(side_effect=[False, True])
+    monkeypatch.setattr(cli, "download_acsm_with_gourou", download)
+    monkeypatch.setattr(cli, "notify", notify)
+    rented: set[str] = set()
+    downloaded: set[str] = set()
+    args = (cli.PendingAction(media), watcher, oidc_config, None, Mock(), rented, downloaded)
+    assert not cli.process_watch_action(*args, listed=True)
+    assert not cli.process_watch_action(*args, listed=False)
+    if lookup:
+        watcher.get_player_licence.side_effect = [OnleiheAuthError("expired"), {"acsm_url": url}]
+        with pytest.raises(OnleiheAuthError):
+            cli.process_watch_action(*args, listed=False)
+        notify.assert_not_called()
+    assert not cli.process_watch_action(*args, listed=False)
+    assert rented == downloaded == {media.product_id}
+    assert cli.process_watch_action(*args, listed=False)
+    assert watcher.get_my_media_items.call_count == 3
+    assert watcher.get_player_licence.call_count == (2 if lookup else 0)
+    watcher.lend.assert_called_once_with(media.product_id)
+    download.assert_called_once()
+    assert download.call_args.kwargs["acsm_url"] == url
+    assert [call.args[5] for call in notify.call_args_list] == [path, path]
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_watch_journal_priming_recovery_and_new_items(
+    watcher: Mock, oidc_config: AppConfig, monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture, enabled: bool,
+) -> None:
+    monkeypatch.setattr(cli, "fetch_all_watched_media", fetch_all_watched_media)
+    monkeypatch.setattr(cli, "normalize_product_watch_ids", lambda client, ids: ids)
+    notify = Mock(return_value=False)
+    monkeypatch.setattr(cli, "notify", notify)
+    watcher.host = FakeClient.host
+    watcher.build_category_search_body.return_value = {}
+    watcher.reserve.return_value = {}
+    title, label, keyword = uuid4().hex, uuid4().hex, uuid4().hex
+    series = ProductDetails(uuid4().hex, uuid4().hex, title, None, "SERIES")
+    issue, extra = stock_item(None), stock_item(None)
+    initial = replace(series, included_media=[issue])
+    expanded = replace(series, included_media=[issue, extra])
+    watcher.get_product.side_effect = [initial, initial, expanded, expanded]
+    old = stock_item("2021-01-02T00:00:00Z")
+    page = SearchResultPage(items=[
+        old, stock_item(None, keyword), stock_item(None), stock_item("2021-01-01T00:00:00Z"),
+    ])
+    watcher.search_media.side_effect = [
+        OnleiheAPIError("temporary"), SearchResultPage(items=[old]), page, page,
+    ]
+    oidc_config.general.watch_product_ids = [series.product_id]
+    oidc_config.general.watch_categories = [
+        WatchCategory(category_ids=[uuid4().hex], keywords=[keyword], description=label)
+    ]
+    oidc_config.notification.events = frozenset({"unmatched_media"} if enabled else set())
+    cli.time.sleep.side_effect = [None, None, None, KeyboardInterrupt]
+    with caplog.at_level(logging.INFO), pytest.raises(KeyboardInterrupt):
+        cli.run_loop(oidc_config, SimpleNamespace(test_notification=False, once=False))
+    summaries = [r for r in caplog.records if "watch '" in r.getMessage()]
+    assert all(r.levelno == logging.INFO and r.local_only for r in summaries)
+    assert [r.getMessage() for r in summaries] == [
+        f"Primed product watch '{title}': 1 item.",
+        f"Product watch '{title}': 1 item, 0 new.",
+        f"Primed category watch '{label}': 1 item, 0 matched, 1 unmatched.",
+        f"Product watch '{title}': 2 items, 1 new.",
+        f"Category watch '{label}': 4 items, 1 matched, 3 unmatched, 2 new (1 matched, 1 unmatched).",
+        f"Product watch '{title}': 2 items, 0 new.",
+        f"Category watch '{label}': 4 items, 1 matched, 3 unmatched, 0 new.",
+    ]

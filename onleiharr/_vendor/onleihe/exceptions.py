@@ -1,3 +1,6 @@
+import re
+
+
 class OnleiheError(Exception):
     """Base exception for onleihe."""
 
@@ -7,6 +10,17 @@ class OnleiheAPIError(OnleiheError):
         super().__init__(message)
         self.status_code = status_code
         self.payload = payload
+        self.before_submission = False
+        self.after_lend = False
+        self.transport_error: str | None = None
+
+    @property
+    def message_id(self) -> str | None:
+        """Expose a bounded technical identifier without free-form server text."""
+        value = self.payload.get("messageId") if isinstance(self.payload, dict) else None
+        if isinstance(value, str) and re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_.-]{0,63}", value):
+            return value
+        return None
 
 
 class OnleiheAuthError(OnleiheAPIError):

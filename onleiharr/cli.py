@@ -10,10 +10,13 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 import unicodedata
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from datetime import datetime
 from pathlib import Path
 from typing import Iterable
+from typing import Literal
 from urllib.parse import parse_qs, urlparse
 
 import apprise
@@ -38,11 +41,14 @@ from onleiharr.auth import (
 from onleiharr.config import (
     AppConfig,
     ConfigError,
+    DEFAULT_CATEGORY_SORT_FIELD,
     DEFAULT_KEYWORD_MATCH_MODE,
+    DEFAULT_MAX_ACTION_ATTEMPTS,
     KEYWORD_MATCH_CONTAINS,
     KEYWORD_MATCH_WORD_START,
     LOG_LEVELS,
     WatchCategory,
+    console_log_level,
     default_config_path,
     load_config,
 )
@@ -59,7 +65,10 @@ from onleiharr.wizard import run_first_start_wizard
 
 logger = logging.getLogger(__name__)
 
+MAX_LOAN_CHECKS = 3
 DRM_ACK_TOKEN = "I_UNDERSTAND"
+# Catalogue titles sometimes use a spacing accent for an apostrophe, as in c´t.
+KEYWORD_APOSTROPHES = str.maketrans(dict.fromkeys("´`’‘ʼ′", "'"))
 PRODUCT_ID_RE = re.compile(r"^[0-9a-fA-F]{24}$")
 
 
@@ -79,6 +88,14 @@ class WatchedMedia:
     keyword_required: bool
     keyword_matched: bool
     cover_url: str | None = None
+    last_in_stock: datetime | None = None
+
+
+@dataclass(frozen=True)
+class WatchSummary:
+    label: str
+    total: int
+    matched: int | None = None
 
 
 @dataclass(frozen=True)
@@ -86,12 +103,18 @@ class WatchPollResult:
     media: list[WatchedMedia]
     errors: int = 0
     successful_sources: frozenset[str] = field(default_factory=frozenset)
+    unmatched: list[WatchedMedia] = field(default_factory=list)
+    newest_stock: dict[str, datetime] = field(default_factory=dict)
+    summaries: dict[str, WatchSummary] = field(default_factory=dict)
+    silent_unmatched: list[WatchedMedia] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
 class CategoryWatchResult:
     media: list[WatchedMedia]
     total: int
+    unmatched: list[WatchedMedia] = field(default_factory=list)
+    newest_stock: datetime | None = None
 
 
 class MaintenanceDetectedError(OnleiheAPIError):
@@ -159,8 +182,8 @@ def _add_common_options(parser: argparse.ArgumentParser, *, suppress_defaults: b
         "--log-level",
         dest="log_level",
         choices=LOG_LEVELS,
-        default=argparse.SUPPRESS if suppress_defaults else "INFO",
-        help="Logging verbosity",
+        default=argparse.SUPPRESS if suppress_defaults else None,
+        help="Console and journal logging level (overrides ONLEIHARR_LOG_LEVEL and general.log_level)",
     )
     parser.add_argument("--version", action="version", version=load_version())
 
@@ -237,15 +260,25 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def setup_logging(level: str) -> None:
+def _http_request_level(record: logging.LogRecord) -> bool:
+    if record.levelno == logging.INFO and str(record.msg).startswith("HTTP Request:"):
+        record.levelno = logging.DEBUG
+        record.levelname = "DEBUG"
+    return True
+
+
+def setup_logging(level: str) -> logging.StreamHandler:
     format_string = (
         "%(levelname)s %(name)s: %(message)s"
         if os.getenv("JOURNAL_STREAM") or os.getenv("INVOCATION_ID")
         else "%(asctime)s [%(levelname)s] %(name)s: %(message)s"
     )
+    # httpx2 emits request URLs at INFO. Keep them out of normal journal output.
+    logging.getLogger("httpx2").addFilter(_http_request_level)
     console = logging.StreamHandler()
     console.setLevel(level)
     logging.basicConfig(level=level, format=format_string, handlers=[console])
+    return console
 
 
 def resolve_config_path(args: argparse.Namespace) -> Path:
@@ -335,18 +368,17 @@ def matches_filter(
         getattr(media, "subtitle", None),
         " ".join(getattr(media, "authors", []) or []),
     ]
-    entries = [entry for entry in filters if entry]
+    entries = [entry.translate(KEYWORD_APOSTROPHES) for entry in filters if entry]
+    values = (str(value).translate(KEYWORD_APOSTROPHES) for value in fields if value)
     if mode == KEYWORD_MATCH_CONTAINS:
-        haystack = " ".join(str(field) for field in fields if field).lower()
+        haystack = " ".join(values).lower()
         return any(entry.lower() in haystack for entry in entries)
     if mode != KEYWORD_MATCH_WORD_START:
         raise ValueError(f"Unsupported keyword match mode: {mode}")
 
     keywords = [entry.casefold() for entry in entries]
-    for value in fields:
-        if not value:
-            continue
-        haystack = str(value).casefold()
+    for value in values:
+        haystack = value.casefold()
         for keyword in keywords:
             start = haystack.find(keyword)
             while start >= 0:
@@ -510,6 +542,7 @@ def media_from_item(
         keyword_required=keyword_required,
         keyword_matched=keyword_matched,
         cover_url=item.cover_url,
+        last_in_stock=item.last_in_stock,
     )
 
 
@@ -604,7 +637,9 @@ def normalize_product_watch_ids(client: OnleiheClient, product_ids: list[str]) -
     return normalized
 
 
-def fetch_product_watch_media(client: OnleiheClient, product_id: str) -> list[WatchedMedia]:
+def fetch_product_watch_media(
+    client: OnleiheClient, product_id: str
+) -> tuple[str, list[WatchedMedia]]:
     product = client.get_product(product_id, include_user_context=False)
     items = product.included_media
     if not items:
@@ -648,7 +683,7 @@ def fetch_product_watch_media(client: OnleiheClient, product_id: str) -> list[Wa
         )
         if converted:
             media.append(converted)
-    return media
+    return product_label(product), media
 
 
 def fetch_category_watch_media(
@@ -658,34 +693,49 @@ def fetch_category_watch_media(
     source: str | None = None,
     keyword_match_mode: str = DEFAULT_KEYWORD_MATCH_MODE,
 ) -> CategoryWatchResult:
-    body = client.build_category_search_body(
-        watch.category_ids,
-        sort=[{"field": watch.sort_field, "order": watch.sort_order}],
-    )
-    post_filters = list(body.get("postFilters", []))
+    sort = [{"field": watch.sort_field, "order": watch.sort_order}]
+    post_filters: list[dict[str, object]] = []
     if watch.media_types:
         post_filters.append({"field": "mediaType", "values": watch.media_types})
     post_filters.extend(watch.filters)
-    if post_filters:
-        body["postFilters"] = merge_filters(post_filters)
-    result = client.search_media(raw_body=body, require_login=False)
+    if watch.thema_codes:
+        result = client.search_thema_categories(
+            watch.thema_codes, sort=sort, post_filters=merge_filters(post_filters)
+        )
+    else:
+        body = client.build_category_search_body(watch.category_ids, sort=sort)
+        filters = [*body.get("postFilters", []), *post_filters]
+        if filters:
+            body["postFilters"] = merge_filters(filters)
+        result = client.search_media(raw_body=body, require_login=False)
     media: list[WatchedMedia] = []
-    source = source or f"category:{watch.description or ','.join(watch.category_ids[:2])}"
+    unmatched: list[WatchedMedia] = []
+    source = source or f"category:{watch.label}"
     total = len(result.items)
     for item in result.items:
         keyword_matched = matches_filter(item, watch.keywords, mode=keyword_match_mode)
-        if not keyword_matched:
-            continue
         converted = media_from_item(
             item,
             host=client.host,
             source=source,
             keyword_required=True,
-            keyword_matched=True,
+            keyword_matched=keyword_matched,
         )
         if converted:
-            media.append(converted)
-    return CategoryWatchResult(media=media, total=total)
+            if keyword_matched:
+                media.append(converted)
+            else:
+                unmatched.append(converted)
+    # The first page sets the baseline even when none of its titles match.
+    newest_stock = None
+    if watch.sort_field == DEFAULT_CATEGORY_SORT_FIELD:
+        newest_stock = max(
+            (item.last_in_stock for item in result.items if item.last_in_stock is not None),
+            default=None,
+        )
+    return CategoryWatchResult(
+        media=media, total=total, unmatched=unmatched, newest_stock=newest_stock
+    )
 
 
 def merge_filters(filters: list[dict[str, object]]) -> list[dict[str, object]]:
@@ -728,21 +778,20 @@ def merge_filters(filters: list[dict[str, object]]) -> list[dict[str, object]]:
 def fetch_all_watched_media(
     client: OnleiheClient,
     config: AppConfig,
-    *,
-    log_summary: bool = False,
 ) -> WatchPollResult:
     media: list[WatchedMedia] = []
+    unmatched: list[WatchedMedia] = []
     errors = 0
     successful_sources: set[str] = set()
+    newest_stock: dict[str, datetime] = {}
+    summaries: dict[str, WatchSummary] = {}
+    silent_unmatched: list[WatchedMedia] = []
     for product_id in config.general.watch_product_ids:
         source = f"product:{product_id}"
         try:
-            product_media = fetch_product_watch_media(client, product_id)
+            title, product_media = fetch_product_watch_media(client, product_id)
             successful_sources.add(source)
-            if log_summary:
-                logger.info("Primed product watch %s with %d media items.", product_id, len(product_media))
-            else:
-                logger.debug("Fetched %d media items for product watch %s", len(product_media), product_id)
+            summaries[source] = WatchSummary(title, len(product_media))
             media.extend(product_media)
         except OnleiheNotFoundError as exc:
             errors += 1
@@ -755,7 +804,7 @@ def fetch_all_watched_media(
             errors += 1
             logger.exception("Failed to fetch product watch %s: %s", product_id, exc)
     for index, watch in enumerate(config.general.watch_categories):
-        label = watch.description or ",".join(watch.category_ids[:2])
+        label = watch.label
         source = f"category:{index}:{label}"
         try:
             category_result = fetch_category_watch_media(
@@ -769,30 +818,27 @@ def fetch_all_watched_media(
                 ),
             )
             successful_sources.add(source)
-            if log_summary:
-                logger.info(
-                    "Primed category watch %s with %d keyword-matched media items (%d total).",
-                    label,
-                    len(category_result.media),
-                    category_result.total,
-                )
-            else:
-                logger.debug(
-                    "Fetched %d matched media items out of %d total for category watch %s",
-                    len(category_result.media),
-                    category_result.total,
-                    watch,
-                )
+            summaries[source] = WatchSummary(label, category_result.total, len(category_result.media))
+            if category_result.newest_stock is not None:
+                newest_stock[source] = category_result.newest_stock
             media.extend(category_result.media)
+            if watch.notify_unmatched and "unmatched_media" in config.notification.events:
+                unmatched.extend(category_result.unmatched)
+            else:
+                silent_unmatched.extend(category_result.unmatched)
         except OnleiheAuthError:
             raise
         except Exception as exc:
             errors += 1
-            logger.exception("Failed to fetch category watch %s: %s", watch.description or watch.category_ids, exc)
+            logger.exception("Failed to fetch category watch %s: %s", watch.label, exc)
     return WatchPollResult(
         media=media,
         errors=errors,
         successful_sources=frozenset(successful_sources),
+        unmatched=unmatched,
+        newest_stock=newest_stock,
+        summaries=summaries,
+        silent_unmatched=silent_unmatched,
     )
 
 
@@ -1094,14 +1140,48 @@ def run_download_command(config: AppConfig, target: str) -> int:
         return 0 if downloaded and returned else 1
 
 
-def maybe_lend_or_reserve(
+def _download_watch_loan(
     media: WatchedMedia,
     client: OnleiheClient,
-    config: AppConfig,
+    gourou_client: GourouClient | None,
+    downloaded_ids: set[str],
+    acsm_url: str | None,
+    lend_id: str | None = None,
+) -> Path | None:
+    if media.media_type in {"E_AUDIO", "AUDIO"}:
+        logger.info("Skipping download for audio media '%s'.", media.title)
+        return None
+    if gourou_client is None or media.product_id in downloaded_ids:
+        return None
+    acsm_url = acsm_url or media.acsm_url
+    if not acsm_url and lend_id:
+        try:
+            acsm_url = client.get_player_licence(lend_id).get("acsm_url")
+        except OnleiheAuthError:
+            raise
+        except OnleiheAPIError as exc:
+            logger.error("Could not fetch licence for '%s' (HTTP %s).", media.title, exc.status_code)
+            return None
+    downloaded, path = download_acsm_with_gourou(
+        product_id=media.product_id,
+        title=media.title,
+        acsm_url=acsm_url,
+        client=client,
+        gourou_client=gourou_client,
+    )
+    if downloaded:
+        downloaded_ids.add(media.product_id)
+    return path
+
+
+def maybe_lend_or_reserve(
+    pending: PendingAction,
+    client: OnleiheClient,
     gourou_client: GourouClient | None,
     rented_media_ids: set[str],
     downloaded_media_ids: set[str],
 ) -> tuple[str, Path | None]:
+    media = pending.media
     if not media.keyword_matched:
         return ("available" if media.available else availability_text(media)), None
     if media.product_id in rented_media_ids:
@@ -1110,8 +1190,11 @@ def maybe_lend_or_reserve(
     if media.available:
         logger.info("%s is available, attempting auto lend", media.title)
         try:
+            pending.action = "lend"
             lend_result = client.lend(media.product_id)
         except OnleiheAPIError as exc:
+            if isinstance(exc, OnleiheAuthError) or exc.after_lend:
+                raise
             if is_maintenance_active(client):
                 raise MaintenanceDetectedError(
                     f"Auto lend failed for {media.product_id} while Onleihe maintenance is active"
@@ -1122,35 +1205,194 @@ def maybe_lend_or_reserve(
                 "Auto lend failed for '%s' because it no longer appears lendable; attempting reservation.",
                 media.title,
             )
+            pending.action = "reserve"
             client.reserve(media.product_id)
             rented_media_ids.add(media.product_id)
             return "auto reserved after lend failed", None
+        if lend_result.get("lend_unconfirmed") is True:
+            raise OnleiheAPIError("Lending job did not confirm the loan")
         rented_media_ids.add(media.product_id)
-        acsm_url = lend_result.get("acsm_url") or media.acsm_url
-        download_path: Path | None = None
-        if media.media_type not in {"E_AUDIO", "AUDIO"}:
-            if media.product_id not in downloaded_media_ids:
-                downloaded, download_path = download_acsm_with_gourou(
-                    product_id=media.product_id,
-                    title=media.title,
-                    acsm_url=acsm_url,
-                    client=client,
-                    gourou_client=gourou_client,
-                )
-                if downloaded:
-                    downloaded_media_ids.add(media.product_id)
-        else:
-            logger.info("Skipping download for audio media '%s'.", media.title)
+        download_path = _download_watch_loan(
+            media, client, gourou_client, downloaded_media_ids, lend_result.get("acsm_url")
+        )
         return "auto lent :)", download_path
 
+    pending.action = "reserve"
     logger.info("%s is unavailable, attempting to reserve", media.title)
     client.reserve(media.product_id)
     rented_media_ids.add(media.product_id)
     return f"auto reserved - {availability_text(media)}", None
 
 
+@dataclass
+class PendingAction:
+    media: WatchedMedia
+    failures: int = 0
+    retry_at: float | None = None
+    action: Literal["lend", "reserve"] | None = None
+    checks: int = 0
+    reconcile: bool = False
+    message: str | None = None
+    download_path: Path | None = None
+    confirmed_loan: MediaItem | None = None
+
+    def rejected(self, limit: int) -> None:
+        self.failures += 1
+        if self.failures >= limit:
+            self.retry_at = None
+            self.message = f"auto lend/reserve failed after {self.failures} attempt(s) - please check manually"
+            return
+        delay = 900 if self.failures == 1 else 3600
+        self.retry_at = time.monotonic() + delay
+        if self.failures == 1:
+            self.message = "auto lend/reserve failed - will retry"
+
+
+def _log_action_error(
+    pending: PendingAction, exc: Exception, limit: int, *, checking: bool = False
+) -> None:
+    # Exceptions and response bodies can contain secrets. Only log controlled details.
+    operation = "My Media check" if checking else "attempt"
+    number = pending.checks + 1 if checking else pending.failures + 1
+    context = (pending.action, pending.media.title, operation, number, limit)
+    if isinstance(exc, OnleiheAPIError):
+        if exc.status_code is not None:
+            logger.error(
+                "Auto %s for '%s' (%s %d/%d) failed (HTTP %d, messageId %s).",
+                *context, exc.status_code, exc.message_id or "unavailable",
+            )
+        else:
+            logger.error(
+                "Auto %s for '%s' (%s %d/%d) failed (%s).",
+                *context, exc.transport_error or type(exc).__name__,
+            )
+        return
+
+    # Include frame locations only, without source lines, locals or exception text.
+    frames = traceback.extract_tb(exc.__traceback__, limit=-5)
+    locations = " -> ".join(
+        f"{Path(frame.filename).name}:{frame.lineno} in {frame.name}" for frame in frames
+    )
+    logger.error(
+        "Unexpected auto %s failure for '%s' (%s %d/%d, %s). Frames: %s",
+        *context, type(exc).__name__, locations,
+    )
+
+
+def process_watch_action(
+    pending: PendingAction,
+    client: OnleiheClient,
+    config: AppConfig,
+    apobj: apprise.Apprise | None,
+    gourou_client: GourouClient | None,
+    rented_ids: set[str],
+    downloaded_ids: set[str],
+    *,
+    listed: bool,
+) -> bool:
+    """Return True once both the account action and delivery are settled."""
+    media = pending.media
+    # Keep a pending notice and its deadline intact across auth and maintenance.
+    # Only a new result may supersede an undelivered message.
+    retry_due = listed and pending.retry_at is not None and time.monotonic() >= pending.retry_at
+    first_attempt = pending.retry_at is None and pending.message is None
+    if not pending.reconcile and (first_attempt or retry_due):
+        limit = getattr(config.general, "max_action_attempts", DEFAULT_MAX_ACTION_ATTEMPTS)
+        try:
+            pending.message, pending.download_path = maybe_lend_or_reserve(
+                pending, client, gourou_client, rented_ids, downloaded_ids
+            )
+            pending.retry_at = None
+        except OnleiheAuthError as exc:
+            pending.reconcile = exc.after_lend or media.product_id in rented_ids
+            raise
+        except MaintenanceDetectedError as exc:
+            if isinstance(exc.__cause__, OnleiheAPIError):
+                pending.reconcile = uncertain_action(exc.__cause__)
+            raise
+        except OnleiheAPIError as exc:
+            pending.reconcile = uncertain_action(exc)
+            if is_maintenance_active(client):
+                raise MaintenanceDetectedError("Watcher action interrupted") from exc
+            _log_action_error(pending, exc, limit)
+            if not pending.reconcile:
+                pending.rejected(limit)
+        except Exception as exc:
+            _log_action_error(pending, exc, limit)
+            pending.retry_at = None
+            pending.message = "auto lend/reserve interrupted - please check manually"
+
+    if pending.reconcile:
+        # A failed check must never put the original POST back on the retry path.
+        pending.retry_at = None
+        max_checks = MAX_LOAN_CHECKS if pending.action == "lend" else 1
+        if pending.checks == 0:
+            logger.warning(
+                "Auto %s outcome uncertain for '%s'. Checking My Media.",
+                pending.action, media.title,
+            )
+        else:
+            logger.debug(
+                "Checking My Media for '%s' (%d/%d).",
+                media.title, pending.checks + 1, max_checks,
+            )
+        try:
+            item = _find_my_media_item(client, media.product_id)
+        except OnleiheAuthError:
+            raise
+        except Exception as exc:
+            if isinstance(exc, OnleiheAPIError) and is_maintenance_active(client):
+                raise MaintenanceDetectedError("Account check interrupted") from None
+            _log_action_error(pending, exc, max_checks, checking=True)
+            item = None
+        pending.checks += 1
+        if item is not None and item.lend_id:
+            rented_ids.add(media.product_id)
+            pending.message = "lending confirmed in My Media"
+            if pending.action == "lend":
+                pending.confirmed_loan = item
+            logger.info(
+                "Lending confirmed for '%s' after %d My Media check(s).",
+                media.title, pending.checks,
+            )
+        elif pending.checks < max_checks:
+            return False
+        else:
+            logger.error(
+                "Auto %s outcome still unknown for '%s' after %d My Media check(s). Check manually.",
+                pending.action, media.title, pending.checks,
+            )
+            pending.message = "auto lend/reserve outcome unknown - please check manually"
+        pending.reconcile = False
+
+    # An interrupted download resumes here without another account check or POST.
+    if pending.confirmed_loan is not None:
+        loan = pending.confirmed_loan
+        pending.download_path = _download_watch_loan(
+            media, client, gourou_client, downloaded_ids, loan.acsm_url, loan.lend_id
+        )
+        pending.confirmed_loan = None
+
+    if pending.message is not None:
+        if not notify(apobj, config.notification, "new_media", media, pending.message, pending.download_path):
+            logger.error("Media notification failed, retrying delivery.", extra={"local_only": True})
+            return False
+        pending.message = None
+    return pending.retry_at is None
+
+
+def uncertain_action(exc: OnleiheAPIError) -> bool:
+    # A connection failure on a follow-up read says nothing about the earlier POST.
+    if exc.after_lend:
+        return True
+    if exc.before_submission:
+        return False
+    code = exc.status_code
+    return code is None or code == 408 or not 400 <= code < 500
+
+
 def lend_failure_allows_reserve(exc: OnleiheAPIError) -> bool:
-    if isinstance(exc, OnleiheAuthError):
+    if exc.before_submission or exc.after_lend or isinstance(exc, OnleiheAuthError):
         return False
     if exc.status_code != 409 or not isinstance(exc.payload, dict):
         return False
@@ -1371,12 +1613,135 @@ def notify_external_auth_required(apobj: apprise.Apprise | None, config: AppConf
     )
 
 
+@dataclass
+class UnmatchedNotifications:
+    """Track delivery independently so a later keyword match can still trigger a loan."""
+
+    seen: set[str] = field(default_factory=set)
+    pending: dict[str, WatchedMedia] = field(default_factory=dict)
+
+    def collect(self, poll: WatchPollResult, primed_sources: set[str]) -> None:
+        # An established watch takes precedence over one being primed this cycle.
+        for item in poll.unmatched:
+            if item.source in primed_sources and item.product_id not in self.seen:
+                self.pending[item.product_id] = item
+        self.seen.update(item.product_id for item in poll.unmatched)
+        # A match supersedes queued notices even if maintenance interrupts processing.
+        if self.pending:
+            for item in poll.media:
+                self.pending.pop(item.product_id, None)
+
+    def deliver(
+        self,
+        config: AppConfig,
+        apobj: apprise.Apprise | None,
+        known_media_ids: set[str],
+        pending_actions: dict[str, PendingAction],
+    ) -> None:
+        for product_id, media in list(self.pending.items()):
+            if product_id in known_media_ids or product_id in pending_actions:
+                del self.pending[product_id]
+            elif notify(
+                apobj, config.notification, "unmatched_media", media, availability_text(media), None
+            ):
+                del self.pending[product_id]
+
+
+def filter_category_backfill(
+    poll: WatchPollResult,
+    baselines: dict[str, datetime],
+    primed_sources: set[str],
+    pending_actions: dict[str, PendingAction],
+) -> WatchPollResult:
+    """Ignore older titles entering the first page without advancing the initial cutoff."""
+
+    def eligible(item: WatchedMedia) -> bool:
+        cutoff = baselines.get(item.source)
+        return (
+            cutoff is None
+            or item.last_in_stock is None
+            or item.last_in_stock >= cutoff
+            or item.product_id in pending_actions
+        )
+
+    media = [item for item in poll.media if eligible(item)]
+    unmatched = [item for item in poll.unmatched if eligible(item)]
+    for source, timestamp in poll.newest_stock.items():
+        if source not in primed_sources:
+            baselines[source] = timestamp
+            logger.debug("Initial stock timestamp for %s is %s.", source, timestamp)
+    return replace(
+        poll, media=media, unmatched=unmatched,
+        silent_unmatched=[item for item in poll.silent_unmatched if eligible(item)],
+    )
+
+
+def log_watch_summaries(
+    poll: WatchPollResult,
+    primed: set[str],
+    new_matches: set[str],
+    seen_unmatched: set[str],
+    known: set[str],
+    pending: dict[str, PendingAction],
+) -> None:
+    matches: dict[str, set[str]] = {}
+    others: dict[str, set[str]] = {}
+    for item in poll.media:
+        if item.product_id in new_matches and item.product_id not in pending:
+            matches.setdefault(item.source, set()).add(item.product_id)
+    for item in poll.unmatched + poll.silent_unmatched:
+        key = item.product_id
+        if (
+            key not in seen_unmatched
+            and key not in known
+            and key not in new_matches
+            and key not in pending
+        ):
+            others.setdefault(item.source, set()).add(key)
+
+    seen_unmatched.update(item.product_id for item in poll.unmatched)
+    seen_unmatched.update(item.product_id for item in poll.silent_unmatched)
+
+    # Repeated poll summaries belong in the journal, never in Apprise.
+    local = {"local_only": True}
+    for source, summary in poll.summaries.items():
+        new = len(matches.get(source, ()))
+        heading = (summary.label, summary.total, "" if summary.total == 1 else "s")
+        if summary.matched is None:
+            if source not in primed:
+                logger.info("Primed product watch '%s': %d item%s.", *heading, extra=local)
+            else:
+                logger.info(
+                    "Product watch '%s': %d item%s, %d new.", *heading, new, extra=local
+                )
+            continue
+        counts = (*heading, summary.matched, summary.total - summary.matched)
+        other = len(others.get(source, ()))
+        if source not in primed:
+            logger.info(
+                "Primed category watch '%s': %d item%s, %d matched, %d unmatched.", *counts, extra=local
+            )
+        elif new or other:
+            logger.info(
+                "Category watch '%s': %d item%s, %d matched, %d unmatched, %d new (%d matched, %d unmatched).",
+                *counts, new + other, new, other, extra=local,
+            )
+        else:
+            logger.info(
+                "Category watch '%s': %d item%s, %d matched, %d unmatched, 0 new.", *counts, extra=local
+            )
+
+
 def _watch(config: AppConfig, args: argparse.Namespace, apobj: apprise.Apprise | None) -> None:
     gourou_client = build_gourou_client(config)
     client = create_onleihe_client(config)
 
+    pending_actions: dict[str, PendingAction] = {}
+    unmatched = UnmatchedNotifications()
+    logged_unmatched: set[str] = set()
     known_media_ids: set[str] = set()
     primed_sources: set[str] = set()
+    stock_baselines: dict[str, datetime] = {}
     rented_media_ids: set[str] = set()
     downloaded_media_ids: set[str] = set()
     first_run = True
@@ -1398,7 +1763,7 @@ def _watch(config: AppConfig, args: argparse.Namespace, apobj: apprise.Apprise |
 
         while True:
             try:
-                poll_result = fetch_all_watched_media(client, config, log_summary=first_run)
+                poll_result = fetch_all_watched_media(client, config)
             except OnleiheAuthError:
                 new_attempts = recover_authentication(
                     client,
@@ -1416,6 +1781,9 @@ def _watch(config: AppConfig, args: argparse.Namespace, apobj: apprise.Apprise |
                 failed_operation="Watch poll",
             ):
                 continue
+            poll_result = filter_category_backfill(
+                poll_result, stock_baselines, primed_sources, pending_actions
+            )
             current_media_list = poll_result.media
             current_media_by_id = {media.product_id: media for media in current_media_list}
             current_sources_by_id: dict[str, set[str]] = {}
@@ -1429,10 +1797,14 @@ def _watch(config: AppConfig, args: argparse.Namespace, apobj: apprise.Apprise |
             for product_id, sources in current_sources_by_id.items():
                 if product_id in known_media_ids:
                     continue
-                if sources & primed_sources:
+                if sources & primed_sources or product_id in pending_actions:
                     new_media_ids.add(product_id)
                 elif sources & newly_primed_sources:
                     known_media_ids.add(product_id)
+            log_watch_summaries(
+                poll_result, primed_sources, new_media_ids, logged_unmatched, known_media_ids, pending_actions,
+            )
+            unmatched.collect(poll_result, primed_sources)
             primed_sources.update(newly_primed_sources)
 
             if first_run:
@@ -1461,39 +1833,35 @@ def _watch(config: AppConfig, args: argparse.Namespace, apobj: apprise.Apprise |
                         "Watch poll had %d failed target(s); keeping existing cache for failed targets.",
                         poll_result.errors,
                     )
-                if new_media_ids:
-                    logger.info("Found %d new media items", len(new_media_ids))
-                else:
-                    logger.debug("No new media found this cycle")
 
-                processed_media_ids: set[str] = set()
                 restart_poll_after_auth_recovery = False
-                for product_id in new_media_ids:
-                    media = current_media_by_id[product_id]
+                # Delivery and reconciliation can finish after a title leaves the page.
+                outstanding = {
+                    key for key, action in pending_actions.items()
+                    if action.message is not None or action.reconcile
+                }
+                for product_id in new_media_ids | outstanding:
+                    if product_id not in pending_actions:
+                        pending_actions[product_id] = PendingAction(current_media_by_id[product_id])
+                    pending = pending_actions[product_id]
+                    if (
+                        product_id in new_media_ids
+                        and not pending.reconcile
+                        and (pending.message is None or pending.retry_at is not None)
+                    ):
+                        pending.media = current_media_by_id[product_id]
+                    media = pending.media
                     try:
-                        message, download_path = maybe_lend_or_reserve(
-                            media,
-                            client,
-                            config,
-                            gourou_client,
-                            rented_media_ids,
-                            downloaded_media_ids,
-                        )
-                        notification_succeeded = notify(
-                            apobj, config.notification, "new_media", media, message, download_path
-                        )
-                        if not notification_succeeded:
-                            logger.error(
-                                "Notification for '%s' failed; leaving it new for a retry.",
-                                media.title,
-                                extra={"local_only": True},
-                            )
-                            continue
-                        processed_media_ids.add(product_id)
+                        if process_watch_action(
+                            pending, client, config, apobj, gourou_client,
+                            rented_media_ids, downloaded_media_ids,
+                            listed=product_id in new_media_ids,
+                        ):
+                            known_media_ids.add(product_id)
+                            del pending_actions[product_id]
                     except MaintenanceDetectedError:
                         logger.warning(
-                            "Auto lend for '%s' failed during Onleihe maintenance; "
-                            "leaving it new for a retry after maintenance.",
+                            "Pausing processing of '%s' during Onleihe maintenance.",
                             media.title,
                         )
                         wait_for_maintenance_end(
@@ -1514,20 +1882,11 @@ def _watch(config: AppConfig, args: argparse.Namespace, apobj: apprise.Apprise |
                         login_attempts = new_attempts
                         restart_poll_after_auth_recovery = True
                         break
-                    except OnleiheAPIError as exc:
-                        if suspend_if_maintenance_active(
-                            client,
-                            config.general.poll_interval_secs,
-                            failed_operation=f"Handling media '{media.title}'",
-                        ):
-                            break
-                        logger.exception("Onleihe API error handling media '%s': %s", media.title, exc)
-                    except Exception as exc:
-                        logger.exception("Error handling media '%s': %s", media.title, exc)
 
-                known_media_ids.update(processed_media_ids)
                 if restart_poll_after_auth_recovery:
                     continue
+
+            unmatched.deliver(config, apobj, known_media_ids, pending_actions)
 
             if lendings_enabled and lendings_next_check_ts is not None and time.monotonic() >= lendings_next_check_ts:
                 try:
@@ -1572,6 +1931,18 @@ def _watch(config: AppConfig, args: argparse.Namespace, apobj: apprise.Apprise |
         client.close()
 
 
+def log_banner(version: str) -> None:
+    banner_lines = [
+        "||  OOO   N   N  L      EEEEE  I  H   H  AAAAA  RRRR   RRRR   ||",
+        "|| O   O  NN  N  L      E      I  H   H  A   A  R   R  R   R  ||",
+        "|| O   O  N N N  L      EEEE   I  HHHHH  AAAAA  RRRR   RRRR   ||",
+        "|| O   O  N  NN  L      E      I  H   H  A   A  R  R   R  R   ||",
+        f"||  OOO   N   N  LLLLL  EEEEE  I  H   H  A   A  R   R  R   R  || {version}",
+    ]
+    for line in banner_lines:
+        logger.info("%s", line)
+
+
 def main(argv: list[str] | None = None) -> int:
     if argv is None:
         argv = sys.argv[1:]
@@ -1586,17 +1957,14 @@ def main(argv: list[str] | None = None) -> int:
         parser.print_help()
         return 0
 
-    setup_logging(args.log_level)
+    try:
+        initial_level = console_log_level(args.log_level or os.getenv("ONLEIHARR_LOG_LEVEL", "INFO"))
+    except ConfigError:
+        parser.error("Invalid ONLEIHARR_LOG_LEVEL. Expected " + ", ".join(LOG_LEVELS))
+    console = setup_logging(initial_level)
     version = load_version()
-    banner_lines = [
-        "||  OOO   N   N  L      EEEEE  I  H   H  AAAAA  RRRR   RRRR   ||",
-        "|| O   O  NN  N  L      E      I  H   H  A   A  R   R  R   R  ||",
-        "|| O   O  N N N  L      EEEE   I  HHHHH  AAAAA  RRRR   RRRR   ||",
-        "|| O   O  N  NN  L      E      I  H   H  A   A  R  R   R  R   ||",
-        f"||  OOO   N   N  LLLLL  EEEEE  I  H   H  A   A  R   R  R   R  || {version}",
-    ]
-    for line in banner_lines:
-        logger.info("%s", line)
+    if args.install_user_systemd or args.init_config or first_start:
+        log_banner(version)
 
     if args.install_user_systemd:
         ensure_config_or_exit(config_path, allow_wizard=not args.no_wizard)
@@ -1634,17 +2002,22 @@ def main(argv: list[str] | None = None) -> int:
     ensure_config_or_exit(config_path, allow_wizard=not args.no_wizard)
 
     try:
-        config = load_config(config_path)
+        config = load_config(config_path, cli_log_level=args.log_level)
     except ConfigError as exc:
         if recover_invalid_config_or_exit(config_path, exc, allow_wizard=not args.no_wizard):
             try:
-                config = load_config(config_path)
+                config = load_config(config_path, cli_log_level=args.log_level)
             except ConfigError as retry_exc:
                 logger.error("Configuration error after recreating config: %s", retry_exc)
                 return 1
         else:
             logger.error("Configuration error: %s", exc)
             return 1
+
+    if config.general.log_level != initial_level:
+        console.setLevel(config.general.log_level)
+        logging.getLogger().setLevel(config.general.log_level)
+    log_banner(version)
 
     if args.interval is not None:
         config.general.poll_interval_secs = args.interval

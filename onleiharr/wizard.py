@@ -17,7 +17,12 @@ from onleiharr._vendor.onleihe import (
     SessionState,
 )
 from onleiharr.auth import default_session_path, external_login_manual, save_session
-from onleiharr.config import KEYWORD_MATCH_WORD_START, ensure_default_config
+from onleiharr.config import (
+    KEYWORD_MATCH_WORD_START,
+    ConfigError,
+    ensure_default_config,
+    resolve_watch_categories,
+)
 
 try:
     import curses
@@ -111,6 +116,8 @@ def build_config_text(config: WizardConfig) -> str:
         "",
         "[general]",
         f"poll_interval_secs = {float(config.poll_interval_secs):.1f}",
+        '# log_level = "INFO"  # Console and systemd journal',
+        "# max_action_attempts = 3",
         f"keyword_match_mode = {_toml_string(config.keyword_match_mode)}",
         "watch_product_ids = [",
     ]
@@ -123,6 +130,7 @@ def build_config_text(config: WizardConfig) -> str:
             [
                 "[[watch_categories]]",
                 f"description = {_toml_string(str(watch.get('description') or 'Category watch'))}",
+                "# notify_unmatched = true",
                 "category_urls = [",
             ]
         )
@@ -131,8 +139,8 @@ def build_config_text(config: WizardConfig) -> str:
         lines.extend(
             [
                 "]",
-                'sort_field = "licence.stockChangedTimestamp"  # Recommended: newest Onleihe stock changes first.',
-                '# Alternative: sort_field = "publicationDate"  # Newest bibliographic publication dates first.',
+                '# sort_field = "licence.stockChangedTimestamp"  # Default: newest stock changes first.',
+                '# sort_field = "publicationDate"  # Newest bibliographic publication dates first.',
                 "keywords = [",
             ]
         )
@@ -151,8 +159,12 @@ def build_config_text(config: WizardConfig) -> str:
     lines.extend(
         [
             "]",
+            '# Add "unmatched_media" for other category titles.',
             'events = ["new_media", "my_media_download"]',
             'log_level = "CRITICAL"',
+            "# Attach downloaded media to notifications on supported targets.",
+            "# Disable this when using public notification relays.",
+            "# attach_downloads = true",
             f"test_notification = {_toml_bool(config.test_notification)}",
             "",
             "[credentials]",
@@ -574,12 +586,17 @@ class FirstStartWizard:
 
     def _line_category_watches(self) -> list[dict[str, list[str] | str]]:
         print()
-        print("Category watches are optional. Paste browser search URLs with categories=.")
+        print("Category watches are optional. Paste browser search URLs with categories= or categoryId=.")
         print(f"Example Sachbuch & Ratgeber URL: {CATEGORY_EXAMPLE}")
         watches: list[dict[str, list[str] | str]] = []
         while _prompt_bool("Add a category watch?", default=False, back=True):
             description = _prompt("Description", default="Category watch", back=True)
             urls = self._line_list("Category URL")
+            try:
+                resolve_watch_categories(urls)
+            except ConfigError as exc:
+                print(f"{exc} Please add the watch again.")
+                continue
             keywords = self._line_list("Keyword")
             if urls and keywords:
                 watches.append({"description": description, "category_urls": urls, "keywords": keywords})
@@ -791,8 +808,13 @@ class FirstStartWizard:
             urls = self._curses_multiline(
                 screen,
                 "Category URLs",
-                ["Paste browser search URLs with categories=.", "Example Sachbuch & Ratgeber:", CATEGORY_EXAMPLE],
+                ["Paste browser search URLs with categories= or categoryId=.", "Example Sachbuch & Ratgeber:", CATEGORY_EXAMPLE],
             )
+            try:
+                resolve_watch_categories(urls)
+            except ConfigError as exc:
+                self._curses_page(screen, [str(exc), "Press Enter to add the watch again."])
+                continue
             keywords = self._curses_multiline(screen, "Keywords", ["One keyword per line."])
             if urls and keywords:
                 watches.append({"description": description, "category_urls": urls, "keywords": keywords})
