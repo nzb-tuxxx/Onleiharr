@@ -268,7 +268,7 @@ Set `notify_unmatched = false` in any `[[watch_categories]]` table to exclude th
 
 Local automatic action diagnostics include the title, action and attempt number. When available, they include the HTTP status and a technical message ID or the transport error type. Forwarded diagnostics mask titles and message IDs.
 
-The watcher forwards logs at or above the configured threshold. From most to least severe, use `CRITICAL` for fatal errors including failed authentication after recovery, `ERROR` for failed operations, `WARNING` for maintenance and recovery attempts, `INFO` for progress, or `DEBUG` for individual polls. `OFF` disables log forwarding. Verbose levels can report activity even with `events = []`. The console uses its own `--log-level`.
+The watcher forwards logs at or above the configured threshold. From most to least severe, use `CRITICAL` for fatal errors including failed authentication after recovery, `ERROR` for failed operations, `WARNING` for maintenance and recovery attempts, `INFO` for progress, or `DEBUG` for individual polls. `OFF` disables log forwarding. Verbose levels can report activity even with `events = []`. The console uses its own `--log-level`. At `INFO`, each successful watch logs a local summary. The first successful poll establishes the baseline. Later summaries count new items after stock filtering, including unmatched titles even when their notifications are disabled. HTTP request lines require `--log-level DEBUG` and may include account identifiers.
 
 Set `attach_downloads = false` under `[notification]` to withhold downloaded files from all targets. File attachments are enabled by default. Covers, titles and links may still be sent. Local downloads continue as usual.
 

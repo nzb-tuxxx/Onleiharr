@@ -103,7 +103,7 @@ Error Handling
 
 Watcher logging and notifications
 - Choose the level by the outcome. The watcher forwards records at or above `notification.log_level` to Apprise. `OFF` disables forwarding. Keep the console threshold (`--log-level`) independent.
-- `DEBUG` for repetitive diagnostics such as per-target counts, unchanged polls and continued maintenance.
+- `DEBUG` for HTTP request lines and continued maintenance. Log per-watch summaries locally at `INFO`. Omit new counts on the first successful poll of each source, including recovery. Exclude retries and suppressed backfill from new counts.
 - `INFO` for normal milestones such as cache priming, successful downloads, maintenance ending and successful reauthentication.
 - `WARNING` when the watcher can adapt, wait or recover. Examples include entering maintenance, starting a fresh login and an unavailable optional downloader.
 - `ERROR` for a failed operation while the watcher can continue or retry. Examples include one failed API request, download or automated login attempt. Use `logger.exception` only when a local traceback is useful and safe.

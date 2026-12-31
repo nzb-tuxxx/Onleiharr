@@ -91,12 +91,21 @@ class WatchedMedia:
 
 
 @dataclass(frozen=True)
+class WatchSummary:
+    label: str
+    total: int
+    matched: int | None = None
+
+
+@dataclass(frozen=True)
 class WatchPollResult:
     media: list[WatchedMedia]
     errors: int = 0
     successful_sources: frozenset[str] = field(default_factory=frozenset)
     unmatched: list[WatchedMedia] = field(default_factory=list)
     newest_stock: dict[str, datetime] = field(default_factory=dict)
+    summaries: dict[str, WatchSummary] = field(default_factory=dict)
+    silent_unmatched: list[WatchedMedia] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -250,12 +259,21 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _http_request_level(record: logging.LogRecord) -> bool:
+    if record.levelno == logging.INFO and str(record.msg).startswith("HTTP Request:"):
+        record.levelno = logging.DEBUG
+        record.levelname = "DEBUG"
+    return True
+
+
 def setup_logging(level: str) -> None:
     format_string = (
         "%(levelname)s %(name)s: %(message)s"
         if os.getenv("JOURNAL_STREAM") or os.getenv("INVOCATION_ID")
         else "%(asctime)s [%(levelname)s] %(name)s: %(message)s"
     )
+    # httpx2 emits request URLs at INFO. Keep them out of normal journal output.
+    logging.getLogger("httpx2").addFilter(_http_request_level)
     console = logging.StreamHandler()
     console.setLevel(level)
     logging.basicConfig(level=level, format=format_string, handlers=[console])
@@ -617,7 +635,9 @@ def normalize_product_watch_ids(client: OnleiheClient, product_ids: list[str]) -
     return normalized
 
 
-def fetch_product_watch_media(client: OnleiheClient, product_id: str) -> list[WatchedMedia]:
+def fetch_product_watch_media(
+    client: OnleiheClient, product_id: str
+) -> tuple[str, list[WatchedMedia]]:
     product = client.get_product(product_id, include_user_context=False)
     items = product.included_media
     if not items:
@@ -661,7 +681,7 @@ def fetch_product_watch_media(client: OnleiheClient, product_id: str) -> list[Wa
         )
         if converted:
             media.append(converted)
-    return media
+    return product_label(product), media
 
 
 def fetch_category_watch_media(
@@ -670,7 +690,6 @@ def fetch_category_watch_media(
     *,
     source: str | None = None,
     keyword_match_mode: str = DEFAULT_KEYWORD_MATCH_MODE,
-    include_unmatched: bool = False,
 ) -> CategoryWatchResult:
     sort = [{"field": watch.sort_field, "order": watch.sort_order}]
     post_filters: list[dict[str, object]] = []
@@ -693,8 +712,6 @@ def fetch_category_watch_media(
     total = len(result.items)
     for item in result.items:
         keyword_matched = matches_filter(item, watch.keywords, mode=keyword_match_mode)
-        if not keyword_matched and not (include_unmatched and watch.notify_unmatched):
-            continue
         converted = media_from_item(
             item,
             host=client.host,
@@ -759,23 +776,20 @@ def merge_filters(filters: list[dict[str, object]]) -> list[dict[str, object]]:
 def fetch_all_watched_media(
     client: OnleiheClient,
     config: AppConfig,
-    *,
-    log_summary: bool = False,
 ) -> WatchPollResult:
     media: list[WatchedMedia] = []
     unmatched: list[WatchedMedia] = []
     errors = 0
     successful_sources: set[str] = set()
     newest_stock: dict[str, datetime] = {}
+    summaries: dict[str, WatchSummary] = {}
+    silent_unmatched: list[WatchedMedia] = []
     for product_id in config.general.watch_product_ids:
         source = f"product:{product_id}"
         try:
-            product_media = fetch_product_watch_media(client, product_id)
+            title, product_media = fetch_product_watch_media(client, product_id)
             successful_sources.add(source)
-            if log_summary:
-                logger.info("Primed product watch %s with %d media items.", product_id, len(product_media))
-            else:
-                logger.debug("Fetched %d media items for product watch %s", len(product_media), product_id)
+            summaries[source] = WatchSummary(title, len(product_media))
             media.extend(product_media)
         except OnleiheNotFoundError as exc:
             errors += 1
@@ -795,7 +809,6 @@ def fetch_all_watched_media(
                 client,
                 watch,
                 source=source,
-                include_unmatched="unmatched_media" in config.notification.events,
                 keyword_match_mode=getattr(
                     config.general,
                     "keyword_match_mode",
@@ -803,24 +816,14 @@ def fetch_all_watched_media(
                 ),
             )
             successful_sources.add(source)
-            if log_summary:
-                logger.info(
-                    "Primed category watch %s with %d keyword-matched media items (%d total).",
-                    label,
-                    len(category_result.media),
-                    category_result.total,
-                )
-            else:
-                logger.debug(
-                    "Fetched %d matched media items out of %d total for category watch %s",
-                    len(category_result.media),
-                    category_result.total,
-                    watch,
-                )
+            summaries[source] = WatchSummary(label, category_result.total, len(category_result.media))
             if category_result.newest_stock is not None:
                 newest_stock[source] = category_result.newest_stock
             media.extend(category_result.media)
-            unmatched.extend(category_result.unmatched)
+            if watch.notify_unmatched and "unmatched_media" in config.notification.events:
+                unmatched.extend(category_result.unmatched)
+            else:
+                silent_unmatched.extend(category_result.unmatched)
         except OnleiheAuthError:
             raise
         except Exception as exc:
@@ -832,6 +835,8 @@ def fetch_all_watched_media(
         successful_sources=frozenset(successful_sources),
         unmatched=unmatched,
         newest_stock=newest_stock,
+        summaries=summaries,
+        silent_unmatched=silent_unmatched,
     )
 
 
@@ -1663,7 +1668,66 @@ def filter_category_backfill(
         if source not in primed_sources:
             baselines[source] = timestamp
             logger.debug("Initial stock timestamp for %s is %s.", source, timestamp)
-    return replace(poll, media=media, unmatched=unmatched)
+    return replace(
+        poll, media=media, unmatched=unmatched,
+        silent_unmatched=[item for item in poll.silent_unmatched if eligible(item)],
+    )
+
+
+def log_watch_summaries(
+    poll: WatchPollResult,
+    primed: set[str],
+    new_matches: set[str],
+    seen_unmatched: set[str],
+    known: set[str],
+    pending: dict[str, PendingAction],
+) -> None:
+    matches: dict[str, set[str]] = {}
+    others: dict[str, set[str]] = {}
+    for item in poll.media:
+        if item.product_id in new_matches and item.product_id not in pending:
+            matches.setdefault(item.source, set()).add(item.product_id)
+    for item in poll.unmatched + poll.silent_unmatched:
+        key = item.product_id
+        if (
+            key not in seen_unmatched
+            and key not in known
+            and key not in new_matches
+            and key not in pending
+        ):
+            others.setdefault(item.source, set()).add(key)
+
+    seen_unmatched.update(item.product_id for item in poll.unmatched)
+    seen_unmatched.update(item.product_id for item in poll.silent_unmatched)
+
+    # Repeated poll summaries belong in the journal, never in Apprise.
+    local = {"local_only": True}
+    for source, summary in poll.summaries.items():
+        new = len(matches.get(source, ()))
+        heading = (summary.label, summary.total, "" if summary.total == 1 else "s")
+        if summary.matched is None:
+            if source not in primed:
+                logger.info("Primed product watch '%s': %d item%s.", *heading, extra=local)
+            else:
+                logger.info(
+                    "Product watch '%s': %d item%s, %d new.", *heading, new, extra=local
+                )
+            continue
+        counts = (*heading, summary.matched, summary.total - summary.matched)
+        other = len(others.get(source, ()))
+        if source not in primed:
+            logger.info(
+                "Primed category watch '%s': %d item%s, %d matched, %d unmatched.", *counts, extra=local
+            )
+        elif new or other:
+            logger.info(
+                "Category watch '%s': %d item%s, %d matched, %d unmatched, %d new (%d matched, %d unmatched).",
+                *counts, new + other, new, other, extra=local,
+            )
+        else:
+            logger.info(
+                "Category watch '%s': %d item%s, %d matched, %d unmatched, 0 new.", *counts, extra=local
+            )
 
 
 def _watch(config: AppConfig, args: argparse.Namespace, apobj: apprise.Apprise | None) -> None:
@@ -1672,6 +1736,7 @@ def _watch(config: AppConfig, args: argparse.Namespace, apobj: apprise.Apprise |
 
     pending_actions: dict[str, PendingAction] = {}
     unmatched = UnmatchedNotifications()
+    logged_unmatched: set[str] = set()
     known_media_ids: set[str] = set()
     primed_sources: set[str] = set()
     stock_baselines: dict[str, datetime] = {}
@@ -1696,7 +1761,7 @@ def _watch(config: AppConfig, args: argparse.Namespace, apobj: apprise.Apprise |
 
         while True:
             try:
-                poll_result = fetch_all_watched_media(client, config, log_summary=first_run)
+                poll_result = fetch_all_watched_media(client, config)
             except OnleiheAuthError:
                 new_attempts = recover_authentication(
                     client,
@@ -1734,6 +1799,9 @@ def _watch(config: AppConfig, args: argparse.Namespace, apobj: apprise.Apprise |
                     new_media_ids.add(product_id)
                 elif sources & newly_primed_sources:
                     known_media_ids.add(product_id)
+            log_watch_summaries(
+                poll_result, primed_sources, new_media_ids, logged_unmatched, known_media_ids, pending_actions,
+            )
             unmatched.collect(poll_result, primed_sources)
             primed_sources.update(newly_primed_sources)
 
@@ -1763,10 +1831,6 @@ def _watch(config: AppConfig, args: argparse.Namespace, apobj: apprise.Apprise |
                         "Watch poll had %d failed target(s); keeping existing cache for failed targets.",
                         poll_result.errors,
                     )
-                if new_media_ids:
-                    logger.info("Found %d new media items", len(new_media_ids))
-                else:
-                    logger.debug("No new media found this cycle")
 
                 restart_poll_after_auth_recovery = False
                 # Delivery and reconciliation can finish after a title leaves the page.

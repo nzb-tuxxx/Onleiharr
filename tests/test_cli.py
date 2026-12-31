@@ -138,7 +138,7 @@ class FakeClient:
 
 
 def test_product_watch_expands_included_media_without_keyword_check():
-    media = fetch_product_watch_media(FakeClient(), "series-1")
+    _, media = fetch_product_watch_media(FakeClient(), "series-1")
 
     assert len(media) == 1
     assert media[0].product_id == "issue-1"
@@ -149,7 +149,7 @@ def test_product_watch_expands_included_media_without_keyword_check():
 
 
 def test_product_watch_resolves_single_issue_container_ids():
-    media = fetch_product_watch_media(FakeClient(), "issue-with-container")
+    _, media = fetch_product_watch_media(FakeClient(), "issue-with-container")
 
     assert [item.product_id for item in media] == ["issue-1"]
     assert media[0].source == "product:issue-with-container"
@@ -584,8 +584,8 @@ def test_run_loop_checks_maintenance_after_poll_error_and_retries(monkeypatch):
     )
     monkeypatch.setattr(cli, "login", lambda client, config: calls.append(("login", None)))
 
-    def fake_fetch_all_watched_media(client, config, *, log_summary=False):
-        calls.append(("fetch", log_summary))
+    def fake_fetch_all_watched_media(client, config):
+        calls.append(("fetch", None))
         errors = 1 if len([call for call in calls if call[0] == "fetch"]) == 1 else 0
         return cli.WatchPollResult(media=[], errors=errors)
 
@@ -593,7 +593,7 @@ def test_run_loop_checks_maintenance_after_poll_error_and_retries(monkeypatch):
 
     cli.run_loop(config, SimpleNamespace(test_notification=False, once=True))
 
-    assert calls == [("login", None), ("fetch", True), ("sleep", 300.0), ("fetch", True)]
+    assert calls == [("login", None), ("fetch", None), ("sleep", 300.0), ("fetch", None)]
     assert client.closed is True
 
 
@@ -639,15 +639,15 @@ def test_run_loop_retries_startup_error_during_maintenance(monkeypatch):
 
     monkeypatch.setattr(cli, "login", fake_login)
 
-    def fake_fetch_all_watched_media(client, config, *, log_summary=False):
-        calls.append(("fetch", log_summary))
+    def fake_fetch_all_watched_media(client, config):
+        calls.append(("fetch", None))
         return cli.WatchPollResult(media=[], errors=0)
 
     monkeypatch.setattr(cli, "fetch_all_watched_media", fake_fetch_all_watched_media)
 
     cli.run_loop(config, SimpleNamespace(test_notification=False, once=True))
 
-    assert calls == [("login", None), ("sleep", 300.0), ("login", None), ("fetch", True)]
+    assert calls == [("login", None), ("sleep", 300.0), ("login", None), ("fetch", None)]
     assert client.closed is True
 
 
@@ -677,7 +677,7 @@ def test_run_loop_recovers_upa_authentication_once(monkeypatch):
     monkeypatch.setattr(cli, "build_gourou_client", lambda config: None)
     monkeypatch.setattr(cli, "login", lambda client, config: calls.append("login"))
 
-    def fetch_media(client, config, *, log_summary=False):
+    def fetch_media(client, config):
         calls.append("fetch")
         if calls.count("fetch") == 1:
             raise OnleiheAuthError("refresh rejected", status_code=401)
@@ -717,7 +717,7 @@ def test_run_loop_upa_exits_after_one_recovery_attempt(monkeypatch):
     monkeypatch.setattr(cli, "build_gourou_client", lambda config: None)
     monkeypatch.setattr(cli, "login", lambda client, config: calls.append("login"))
 
-    def fetch_media(client, config, *, log_summary=False):
+    def fetch_media(client, config):
         calls.append("fetch")
         raise OnleiheAuthError("refresh rejected", status_code=401)
 
@@ -765,7 +765,7 @@ def test_run_loop_resets_auth_recovery_after_successful_cycle(monkeypatch):
         SimpleNamespace(monotonic=lambda: 0.0, sleep=lambda secs: None),
     )
 
-    def fetch_media(client, config, *, log_summary=False):
+    def fetch_media(client, config):
         calls.append("fetch")
         try:
             result = next(fetch_results)
@@ -938,7 +938,7 @@ def test_run_loop_keeps_healthy_watches_active_and_primes_recovered_watch(monkey
     )
     handled_ids: list[str] = []
 
-    def fetch_media(client, config, *, log_summary=False):
+    def fetch_media(client, config):
         try:
             return next(poll_results)
         except StopIteration:
@@ -1003,7 +1003,7 @@ def test_run_loop_retries_transient_media_handling_error(monkeypatch):
     )
     attempts = 0
 
-    def fetch_media(client, config, *, log_summary=False):
+    def fetch_media(client, config):
         try:
             return next(poll_results)
         except StopIteration:
@@ -1069,7 +1069,7 @@ def test_run_loop_retries_notification_without_repeating_lend(monkeypatch):
     lend_attempts = 0
     notification_results = iter([False, True])
 
-    def fetch_media(client, config, *, log_summary=False):
+    def fetch_media(client, config):
         try:
             return next(poll_results)
         except StopIteration:
@@ -2864,3 +2864,49 @@ def test_reconciled_loan_download_survives_delivery_retry(
     download.assert_called_once()
     assert download.call_args.kwargs["acsm_url"] == url
     assert [call.args[5] for call in notify.call_args_list] == [path, path]
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_watch_journal_priming_recovery_and_new_items(
+    watcher: Mock, oidc_config: AppConfig, monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture, enabled: bool,
+) -> None:
+    monkeypatch.setattr(cli, "fetch_all_watched_media", fetch_all_watched_media)
+    monkeypatch.setattr(cli, "normalize_product_watch_ids", lambda client, ids: ids)
+    notify = Mock(return_value=False)
+    monkeypatch.setattr(cli, "notify", notify)
+    watcher.host = FakeClient.host
+    watcher.build_category_search_body.return_value = {}
+    watcher.reserve.return_value = {}
+    title, label, keyword = uuid4().hex, uuid4().hex, uuid4().hex
+    series = ProductDetails(uuid4().hex, uuid4().hex, title, None, "SERIES")
+    issue, extra = stock_item(None), stock_item(None)
+    initial = replace(series, included_media=[issue])
+    expanded = replace(series, included_media=[issue, extra])
+    watcher.get_product.side_effect = [initial, initial, expanded, expanded]
+    old = stock_item("2021-01-02T00:00:00Z")
+    page = SearchResultPage(items=[
+        old, stock_item(None, keyword), stock_item(None), stock_item("2021-01-01T00:00:00Z"),
+    ])
+    watcher.search_media.side_effect = [
+        OnleiheAPIError("temporary"), SearchResultPage(items=[old]), page, page,
+    ]
+    oidc_config.general.watch_product_ids = [series.product_id]
+    oidc_config.general.watch_categories = [
+        WatchCategory(category_ids=[uuid4().hex], keywords=[keyword], description=label)
+    ]
+    oidc_config.notification.events = frozenset({"unmatched_media"} if enabled else set())
+    cli.time.sleep.side_effect = [None, None, None, KeyboardInterrupt]
+    with caplog.at_level(logging.INFO), pytest.raises(KeyboardInterrupt):
+        cli.run_loop(oidc_config, SimpleNamespace(test_notification=False, once=False))
+    summaries = [r for r in caplog.records if "watch '" in r.getMessage()]
+    assert all(r.levelno == logging.INFO and r.local_only for r in summaries)
+    assert [r.getMessage() for r in summaries] == [
+        f"Primed product watch '{title}': 1 item.",
+        f"Product watch '{title}': 1 item, 0 new.",
+        f"Primed category watch '{label}': 1 item, 0 matched, 1 unmatched.",
+        f"Product watch '{title}': 2 items, 1 new.",
+        f"Category watch '{label}': 4 items, 1 matched, 3 unmatched, 2 new (1 matched, 1 unmatched).",
+        f"Product watch '{title}': 2 items, 0 new.",
+        f"Category watch '{label}': 4 items, 1 matched, 3 unmatched, 0 new.",
+    ]

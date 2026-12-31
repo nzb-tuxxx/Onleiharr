@@ -364,3 +364,20 @@ def test_skipped_or_failed_media_delivery_never_logged_as_sent(
         target.notify.return_value = False
         assert not notifications.notify(target, settings, "new_media", media, "available", None)
     assert [record.levelno for record in caplog.records] == [logging.WARNING, logging.ERROR]
+
+
+@pytest.mark.parametrize("level", ["INFO", "DEBUG"])
+def test_http_request_lines_require_debug(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture, level: str
+) -> None:
+    root = logging.getLogger()
+    monkeypatch.setattr(root, "handlers", [])
+    monkeypatch.setattr(root, "level", root.level)
+    http = logging.getLogger("httpx2")
+    monkeypatch.setattr(http, "filters", [])
+    cli.setup_logging(level)
+    http.info("HTTP Request: %s %s", "GET", "https://example.invalid/")
+    http.warning("Transport warning")
+    output = capsys.readouterr().err
+    assert ("HTTP Request:" in output) == (level == "DEBUG")
+    assert "Transport warning" in output
