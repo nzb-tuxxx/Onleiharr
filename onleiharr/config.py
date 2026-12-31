@@ -208,8 +208,8 @@ category_ids = [
 category_urls = [
   # "https://niedersachsen.onleihe.de/search?categories=%5B%2265afa17e40246d5939bdbb53%22%5D",
 ]
-sort_field = "licence.stockChangedTimestamp"  # Recommended: newest Onleihe stock changes first.
-# Alternative: sort_field = "publicationDate"  # Newest bibliographic publication dates first.
+# sort_field = "licence.stockChangedTimestamp"  # Default: newest stock changes first.
+# sort_field = "publicationDate"  # Newest bibliographic publication dates first.
 keywords = [
   "keyword fragment one",
   "keyword fragment two",
@@ -453,16 +453,28 @@ def _load_watch_category(raw: dict[str, Any], index: int) -> WatchCategory:
     merged_ids, thema_codes = resolve_watch_categories(category_urls, category_ids)
     media_types = _string_list(raw.get("media_types"))
     filters = _dict_list(raw.get("filters"))
-    configured_sort_field = _optional_str(raw.get("sort_field"))
-    sort_field = configured_sort_field or DEFAULT_CATEGORY_SORT_FIELD
+    sort_field = _optional_str(raw.get("sort_field", DEFAULT_CATEGORY_SORT_FIELD))
+    if sort_field not in (DEFAULT_CATEGORY_SORT_FIELD, "publicationDate"):
+        raise ConfigError(
+            f'sort_field must be "{DEFAULT_CATEGORY_SORT_FIELD}" or "publicationDate".'
+        )
+    conflicting_sort = False
     for url in category_urls:
         if urlparse(url).scheme == "http":
             logger.warning("watch_categories entry %d: category URL should use HTTPS.", index)
         options = extract_category_options_from_url(url)
         media_types.extend(options.media_types)
         filters.extend(options.filters)
-        if options.sort_field and configured_sort_field is None:
-            sort_field = options.sort_field
+        if any(value != sort_field for value in options.sort_fields) or any(
+            value.lower() not in {"desc", "descending"} for value in options.sort_types
+        ):
+            conflicting_sort = True
+    if conflicting_sort:
+        logger.warning(
+            "watch_categories entry %d: ignoring conflicting URL sorting (sortField/sortType). "
+            "Using %s descending. Set sort_field in this watch to change the field.",
+            index, sort_field,
+        )
     if thema_codes and any(item.get("field") == "themaCategories.id" for item in filters):
         raise ConfigError("Use categoryId= without additional Thema filters.")
     notify_unmatched = raw.get("notify_unmatched", True)
@@ -526,8 +538,8 @@ def _validate_config_shape(data: dict[str, Any]) -> None:
 class CategoryUrlOptions:
     media_types: list[str]
     filters: list[dict[str, Any]]
-    sort_field: str | None
-    sort_order: str
+    sort_fields: list[str]
+    sort_types: list[str]
 
 
 FILTER_QUERY_FIELDS = {
@@ -583,7 +595,7 @@ def resolve_watch_categories(
             ids.extend(extract_category_ids_from_url(url))
         else:
             options = extract_category_options_from_url(url)
-            if not (options.media_types or options.filters or options.sort_field):
+            if not (options.media_types or options.filters or options.sort_fields):
                 raise ConfigError("URL needs a category, supported filters or a sort field.")
             if any(item["field"] == "themaCategories.id" for item in options.filters):
                 has_thema_filter = True
@@ -618,7 +630,6 @@ def extract_category_ids_from_url(url: str) -> list[str]:
 def extract_category_options_from_url(url: str) -> CategoryUrlOptions:
     query = parse_qs(urlparse(url).query)
     media_types = _split_query_values(query.get("mediaType", []))
-    sort_field = _optional_str((query.get("sortField") or [None])[0])
     filters = []
     for key, values in query.items():
         field = FILTER_QUERY_ALIASES.get(key, key)
@@ -632,8 +643,8 @@ def extract_category_options_from_url(url: str) -> CategoryUrlOptions:
     return CategoryUrlOptions(
         media_types=media_types,
         filters=filters,
-        sort_field=sort_field,
-        sort_order="DESC",
+        sort_fields=query.get("sortField", []),
+        sort_types=query.get("sortType", []),
     )
 
 

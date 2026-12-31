@@ -95,7 +95,8 @@ def test_build_config_text_writes_product_and_category_watches(tmp_path):
     assert config.general.watch_categories[0].sort_field == "licence.stockChangedTimestamp"
     assert config.general.keyword_match_mode == "word_start"
     assert 'keyword_match_mode = "word_start"' in text
-    assert '# Alternative: sort_field = "publicationDate"' in text
+    assert '# sort_field = "licence.stockChangedTimestamp"' in text
+    assert '# sort_field = "publicationDate"' in text
 
 
 def test_normalize_host_accepts_urls_and_hosts():

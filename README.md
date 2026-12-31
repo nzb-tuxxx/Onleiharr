@@ -151,8 +151,8 @@ category_ids = [
 category_urls = [
   "https://niedersachsen.onleihe.de/search?categories=%5B%2265afa17e40246d5939bdbb53%22%5D",
 ]
-sort_field = "licence.stockChangedTimestamp"  # Recommended: newest Onleihe stock changes first.
-# Alternative: sort_field = "publicationDate"  # Newest bibliographic publication dates first.
+# sort_field = "licence.stockChangedTimestamp"  # Default: newest stock changes first.
+# sort_field = "publicationDate"  # Newest bibliographic publication dates first.
 keywords = ["python", "meinHobby"]
 
 [notification]
@@ -199,8 +199,9 @@ For an external-login library, the wizard writes `auth_type = "open_id"` and `se
 Behavior:
 - `watch_product_ids` are direct product or series watches and do not use keyword filtering.
 - `watch_categories` combine `category_ids` and IDs extracted from `category_urls`, then search newest media first with a fixed page size of 50.
-- For Thema categories, use a separate `[[watch_categories]]` table with e.g. `category_urls = ["https://niedersachsen.onleihe.de/search?categoryId=U&mediaType=E_MAGAZINE"]` and your `keywords`. The search includes subcategories. Multiple codes (e.g. `categoryId=U,F`) are combined with OR. A URL can supply just filters or sorting when another URL or `category_ids` supplies the category. Use HTTPS. Legacy HTTP URLs are parsed locally with a warning. Keep `categoryId=` separate from `categories=`, explicit `category_ids` and other Thema filters within a watch.
-- Category watches default to `sort_field = "licence.stockChangedTimestamp"` because it puts recent Onleihe licence-stock additions or changes first, including older publications newly added to the catalogue. Put it directly in the corresponding `[[watch_categories]]` table, alongside `category_urls` and `keywords`, as shown above. The alternative `sort_field = "publicationDate"` follows the title's bibliographic publication date. An explicit `sort_field` takes precedence over a `sortField` imported from a category URL. Category-watch sorting is always descending.
+- For Thema categories, use a separate `[[watch_categories]]` table with e.g. `category_urls = ["https://niedersachsen.onleihe.de/search?categoryId=U&mediaType=E_MAGAZINE"]` and your `keywords`. The search includes subcategories. Multiple codes (e.g. `categoryId=U,F`) are combined with OR. A URL can supply just filters when another URL or `category_ids` supplies the category. Use HTTPS. Legacy HTTP URLs are parsed locally with a warning. Keep `categoryId=` separate from `categories=`, explicit `category_ids` and other Thema filters within a watch.
+- Category watches always sort descending. The default `sort_field = "licence.stockChangedTimestamp"` puts recent stock changes first, including newly acquired older publications. The only alternative is `sort_field = "publicationDate"`, which sorts by bibliographic publication date.
+- **Migration for existing watches** — Onleiharr now ignores `sortField` and `sortType` in category URLs. If you relied on `sortField=publicationDate`, add `sort_field = "publicationDate"` directly to the corresponding `[[watch_categories]]` table. Conflicting URL sorting produces one warning per watch when loading the config. Supplemental URLs containing only `sortField` remain valid when the category comes from elsewhere and can be removed.
 - With stock sorting, the first successful poll of each category watch records the newest valid `lastInStockDate` on its first page in memory. Older titles that later enter the page do not trigger notifications, loans or reservations, even if indexed late. The cutoff stays fixed until restart. Equal timestamps, missing or invalid dates, and other sort orders use the usual product ID checks. Pending actions can still finish.
 - Category watches automatically lend or reserve media only when their title, subtitle, or authors match the configured `keywords`. `keyword_match_mode = "word_start"` matches at the start of a field or after a separator (including spaces, `_`, `-`, and punctuation), so stems such as `finanz` still match `Finanzen` without matching the middle of unrelated words. Existing configs without this setting use the legacy `contains` mode.
 - Both keyword modes treat common apostrophe variants alike in titles, subtitles and author names. For example, `c't` matches `c´t` and `c’t` but not `ct`. Notifications retain the original spelling.

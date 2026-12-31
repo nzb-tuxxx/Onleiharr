@@ -138,8 +138,8 @@ def build_config_text(config: WizardConfig) -> str:
         lines.extend(
             [
                 "]",
-                'sort_field = "licence.stockChangedTimestamp"  # Recommended: newest Onleihe stock changes first.',
-                '# Alternative: sort_field = "publicationDate"  # Newest bibliographic publication dates first.',
+                '# sort_field = "licence.stockChangedTimestamp"  # Default: newest stock changes first.',
+                '# sort_field = "publicationDate"  # Newest bibliographic publication dates first.',
                 "keywords = [",
             ]
         )

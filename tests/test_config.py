@@ -261,7 +261,7 @@ def test_extract_category_ids_from_url_decodes_browser_categories():
     assert ids == ["cat-a", "cat-b"]
 
 
-def test_load_config_derives_media_type_and_sort_from_category_url(tmp_path: Path):
+def test_category_url_preserves_filters_but_ignores_sorting(tmp_path: Path) -> None:
     body = base_config().replace(
         "https://niedersachsen.onleihe.de/search?categories=%5B%22cat-2%22%2C%22cat-1%22%5D",
         "https://niedersachsen.onleihe.de/search?categories=%5B%22cat-2%22%5D&mediaType=E_BOOK%2CE_AUDIO&language=ger&authors_fullName=Ada&publisher.name=Pub&rating.value=4&licence.isAvailable=true&sortField=publicationDate&sortType=ascending",
@@ -278,22 +278,22 @@ def test_load_config_derives_media_type_and_sort_from_category_url(tmp_path: Pat
         {"field": "rating.value", "values": ["4"]},
         {"field": "licence.isAvailable", "values": ["true"]},
     ]
-    assert watch.sort_field == "publicationDate"
+    assert watch.sort_field == "licence.stockChangedTimestamp"
     assert watch.sort_order == "DESC"
 
 
-def test_explicit_category_sort_field_overrides_url(tmp_path: Path):
+def test_explicit_category_sort_field_overrides_url(tmp_path: Path) -> None:
     body = base_config().replace(
         'keywords = ["python"]',
-        'sort_field = "licence.stockChangedTimestamp"\nkeywords = ["python"]',
+        'sort_field = "publicationDate"\nkeywords = ["python"]',
     ).replace(
         "https://niedersachsen.onleihe.de/search?categories=%5B%22cat-2%22%2C%22cat-1%22%5D",
-        "https://niedersachsen.onleihe.de/search?categories=%5B%22cat-2%22%5D&sortField=publicationDate",
+        "https://niedersachsen.onleihe.de/search?categories=%5B%22cat-2%22%5D&sortField=licence.stockChangedTimestamp",
     )
 
     config = load_config(write_config(tmp_path, body))
 
-    assert config.general.watch_categories[0].sort_field == "licence.stockChangedTimestamp"
+    assert config.general.watch_categories[0].sort_field == "publicationDate"
 
 
 def test_category_watch_requires_keywords(tmp_path: Path):
@@ -558,7 +558,7 @@ def test_thema_watch_is_separate_from_tree_ids(tmp_path: Path) -> None:
     assert watch.category_ids == []
     assert watch.thema_codes == ["U", "F"]
     assert watch.media_types == ["E_MAGAZINE"]
-    assert watch.sort_field == "publicationDate"
+    assert watch.sort_field == "licence.stockChangedTimestamp"
 
 
 def test_notify_unmatched_category_override(tmp_path: Path) -> None:
@@ -590,7 +590,7 @@ def test_supplemental_category_urls(tmp_path: Path, source: str) -> None:
     body = body.replace("category_urls = [", f'category_urls = ["{prefix}sortField=publicationDate",')
     watch = load_config(write_config(tmp_path, body), env={}).general.watch_categories[0]
     assert watch.filters == [{"field": "language", "values": ["ger"]}]
-    assert watch.sort_field == "publicationDate"
+    assert watch.sort_field == "licence.stockChangedTimestamp"
 
 
 @pytest.mark.parametrize("url", [
@@ -606,3 +606,35 @@ keywords = ["Japan"]
 """
     with pytest.raises(ConfigError, match="watch_categories entry 2:"):
         load_config(write_config(tmp_path, body), env={})
+
+
+@pytest.mark.parametrize("value", ['"lastInStockDate"', '""', 'false', '["publicationDate"]'])
+def test_invalid_category_sort_field_names_watch(tmp_path: Path, value: str) -> None:
+    body = base_config().replace("[[watch_categories]]", f"[[watch_categories]]\nsort_field = {value}")
+    with pytest.raises(
+        ConfigError, match=r"entry 1: sort_field.*licence.stockChangedTimestamp.*publicationDate"
+    ):
+        load_config(write_config(tmp_path, body), env={})
+
+
+@pytest.mark.parametrize(
+    ("query", "warnings"),
+    [
+        ("sortField=licence.stockChangedTimestamp&sortType=descending", 0),
+        ("sortType=ascending", 1),
+        ("sortField=publicationDate", 1),
+        ("sortField=licence.stockChangedTimestamp&sortField=private-value", 1),
+    ],
+)
+def test_url_sort_warning_once_per_watch(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, query: str, warnings: int
+) -> None:
+    body = base_config().replace(
+        "category_urls = [",
+        f'category_urls = ["https://example.invalid/search?language=ger&{query}",',
+    ).replace("?categories=", f"?{query}&categories=")
+    watch = load_config(write_config(tmp_path, body), env={}).general.watch_categories[0]
+    assert watch.sort_field == "licence.stockChangedTimestamp"
+    assert watch.sort_order == "DESC"
+    assert caplog.text.count("entry 1: ignoring conflicting URL sorting") == warnings
+    assert "private-value" not in caplog.text
