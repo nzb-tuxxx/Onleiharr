@@ -337,3 +337,30 @@ def test_media_notification_title(
     media = Mock(title="Book", authors=[], cover_url=None)
     assert notifications.notify(target, config.notification, event, media, "available", None)
     assert target.notify.call_args.kwargs["title"] == title
+
+
+@pytest.mark.parametrize("event", ["new_media", "my_media_download", "unmatched_media"])
+def test_media_delivery_logged_locally(
+    config: AppConfig, target: Mock, caplog: pytest.LogCaptureFixture, event: str
+) -> None:
+    config.notification.events = frozenset({event})
+    media = Mock(title="Book", product_id="book-1", authors=[], cover_url=None)
+    with caplog.at_level(logging.INFO), forward_logs(target, "INFO"):
+        assert notifications.notify(target, config.notification, event, media, "available", None)
+    target.notify.assert_called_once()
+    assert caplog.messages == [f"Sent {event} notification for 'Book' (product_id='book-1')."]
+    assert caplog.records[0].levelno == logging.INFO
+
+
+def test_skipped_or_failed_media_delivery_never_logged_as_sent(
+    config: AppConfig, target: Mock, caplog: pytest.LogCaptureFixture
+) -> None:
+    media = Mock(title="Book", product_id="book-1", authors=[], cover_url=None)
+    settings = config.notification
+    with caplog.at_level(logging.INFO):
+        assert notifications.notify(target, settings, "unmatched_media", media, "available", None)
+        target.notify.assert_not_called()
+        assert notifications.notify(None, settings, "new_media", media, "available", None)
+        target.notify.return_value = False
+        assert not notifications.notify(target, settings, "new_media", media, "available", None)
+    assert [record.levelno for record in caplog.records] == [logging.WARNING, logging.ERROR]
