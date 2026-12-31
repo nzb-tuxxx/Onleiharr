@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import gzip
 from typing import Any
+from uuid import uuid4
 
 import httpx2
 import pytest
@@ -527,11 +528,11 @@ def test_read_failure_after_lend_is_distinct_from_rejection(monkeypatch: pytest.
 def test_unfinished_lending_job_is_unconfirmed(monkeypatch: pytest.MonkeyPatch) -> None:
     with OnleiheClient(onleihe_id="oid", library_id="lid") as client:
         client.session = SessionState(access_token="access", user_id="uid")
-        job = JobStatus(id="job", state="IN_PROGRESS", completed=False)
-        monkeypatch.setattr(client, "_post", lambda *args, **kwargs: {"id": "job", "state": job.state})
+        job = JobStatus(id=uuid4().hex, state="IN_PROGRESS", completed=False)
+        monkeypatch.setattr(client, "_post", lambda *args, **kwargs: {"id": job.id, "state": job.state})
         monkeypatch.setattr(client, "wait_for_job", lambda *args, **kwargs: job)
-        monkeypatch.setattr(client, "get_my_media_items", lambda: [])
-        assert client.lend("book")["lend_unconfirmed"] is True
+        monkeypatch.setattr(client, "get_my_media_items", lambda: pytest.fail("premature account check"))
+        assert client.lend(uuid4().hex)["lend_unconfirmed"] is True
 
 
 @pytest.mark.parametrize("value", ["limit\nprivate", "https://example.org", "x" * 65, 123, None])

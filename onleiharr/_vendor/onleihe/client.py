@@ -681,13 +681,14 @@ class OnleiheClient:
                 response["care_drm_uri"] = job.care_drm_uri
                 response["pdf_url"] = job.pdf_url
                 response["epub_url"] = job.epub_url
+        # The caller reconciles unfinished jobs against My Media on its own schedule.
+        if response.get("lend_unconfirmed"):
+            return response
         if wait_for_acsm and response.get("acsm_url") is None and response.get("acs_drm_uri") is None:
             with _lend_followup():
                 items = self.get_my_media_items()
             for item in items:
                 if item.product_id == product_id or item.id == product_id:
-                    if item.lend_id:
-                        response.pop("lend_unconfirmed", None)
                     response["licence_url"] = item.licence_url
                     response["acsm_url"] = item.acsm_url
                     response["acs_drm_uri"] = item.acs_drm_uri
