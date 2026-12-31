@@ -92,6 +92,7 @@ class GeneralConfig:
     watch_categories: list[WatchCategory]
     keyword_match_mode: str = DEFAULT_KEYWORD_MATCH_MODE
     max_action_attempts: int = DEFAULT_MAX_ACTION_ATTEMPTS
+    log_level: str = "INFO"
 
 
 @dataclass
@@ -120,7 +121,7 @@ class ConfigError(Exception):
 
 TOP_LEVEL_KEYS = {"general", "watch_categories", "notification", "credentials", "gourou", "external_auth"}
 SECTION_KEYS = {
-    "general": {"max_action_attempts", "poll_interval_secs", "watch_product_ids", "keyword_match_mode"},
+    "general": {"log_level", "max_action_attempts", "poll_interval_secs", "watch_product_ids", "keyword_match_mode"},
     "notification": {"urls", "apprise_config_path", "test_notification", "events", "log_level", "attach_downloads", "email"},
     "credentials": {
         "username",
@@ -192,6 +193,7 @@ def _default_template() -> str:
 
 [general]
 poll_interval_secs = 300.0
+# log_level = "INFO"  # Console and systemd journal
 # max_action_attempts = 3
 keyword_match_mode = "word_start"
 watch_product_ids = [
@@ -253,7 +255,16 @@ password = "your-password"
 """
 
 
-def load_config(path: Path, env: os._Environ[str] | None = None) -> AppConfig:
+def console_log_level(value: object) -> str:
+    level = str(value).strip().upper()
+    if level not in LOG_LEVELS:
+        raise ConfigError("Invalid general.log_level. Expected DEBUG, INFO, WARNING, ERROR or CRITICAL.")
+    return level
+
+
+def load_config(
+    path: Path, env: os._Environ[str] | None = None, *, cli_log_level: str | None = None
+) -> AppConfig:
     environ = env if env is not None else os.environ
     data = _read_toml(path)
     _validate_config_shape(data)
@@ -263,6 +274,9 @@ def load_config(path: Path, env: os._Environ[str] | None = None) -> AppConfig:
     credentials_section = _section(data, "credentials")
     gourou_section = _section(data, "gourou")
 
+    console_level = console_log_level(
+        cli_log_level or environ.get("ONLEIHARR_LOG_LEVEL", general_section.get("log_level", "INFO"))
+    )
     poll_interval_env = _env_float(environ.get("ONLEIHARR_POLL_INTERVAL"))
     poll_interval = (
         poll_interval_env
@@ -342,6 +356,7 @@ def load_config(path: Path, env: os._Environ[str] | None = None) -> AppConfig:
     return AppConfig(
         general=GeneralConfig(
             poll_interval_secs=float(poll_interval),
+            log_level=console_level,
             watch_product_ids=watch_product_ids,
             watch_categories=watch_categories,
             keyword_match_mode=keyword_match_mode,

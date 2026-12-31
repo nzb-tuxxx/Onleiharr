@@ -381,3 +381,51 @@ def test_http_request_lines_require_debug(
     output = capsys.readouterr().err
     assert ("HTTP Request:" in output) == (level == "DEBUG")
     assert "Transport warning" in output
+
+
+@pytest.mark.parametrize(
+    ("configured", "environment", "options", "expected"),
+    [
+        (None, None, [], "INFO"),
+        ("debug", None, [], "DEBUG"),
+        ("WARNING", None, [], "WARNING"),
+        ("WARNING", "debug", [], "DEBUG"),
+        ("DEBUG", "WARNING", ["--log-level", "INFO"], "INFO"),
+    ],
+)
+def test_console_level_precedence(
+    config: AppConfig,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture,
+    configured: str | None,
+    environment: str | None,
+    options: list[str],
+    expected: str,
+) -> None:
+    root = logging.getLogger()
+    monkeypatch.setattr(root, "handlers", [])
+    monkeypatch.setattr(root, "level", root.level)
+    monkeypatch.delenv("ONLEIHARR_LOG_LEVEL", raising=False)
+    monkeypatch.setenv("ONLEIHARR_NOTIFICATION_LOG_LEVEL", "ERROR")
+    if environment:
+        monkeypatch.setenv("ONLEIHARR_LOG_LEVEL", environment)
+    if configured:
+        with config.config_path.open("a") as stream:
+            stream.write(f'\n[general]\nlog_level = "{configured}"\n')
+    run = Mock()
+    monkeypatch.setattr(cli, "run_loop", run)
+    assert cli.main(["-c", str(config.config_path), "watch", *options]) == 0
+    loaded = run.call_args.args[0]
+    assert loaded.general.log_level == expected
+    assert loaded.notification.log_level == "ERROR"
+    output = capsys.readouterr().err
+    assert ("Configured product watch ids" in output) == (expected == "DEBUG")
+    assert ("Loaded config" in output) == (expected != "WARNING")
+
+
+def test_invalid_console_level(config: AppConfig) -> None:
+    with config.config_path.open("a") as stream:
+        stream.write('\n[general]\nlog_level = "OFF"\n')
+    with pytest.raises(cli.ConfigError, match="general.log_level"):
+        load_config(config.config_path, env={})
+    assert load_config(config.config_path, env={"ONLEIHARR_LOG_LEVEL": "INFO"}).general.log_level == "INFO"

@@ -48,6 +48,7 @@ from onleiharr.config import (
     KEYWORD_MATCH_WORD_START,
     LOG_LEVELS,
     WatchCategory,
+    console_log_level,
     default_config_path,
     load_config,
 )
@@ -181,8 +182,8 @@ def _add_common_options(parser: argparse.ArgumentParser, *, suppress_defaults: b
         "--log-level",
         dest="log_level",
         choices=LOG_LEVELS,
-        default=argparse.SUPPRESS if suppress_defaults else "INFO",
-        help="Logging verbosity",
+        default=argparse.SUPPRESS if suppress_defaults else None,
+        help="Console and journal logging level (overrides ONLEIHARR_LOG_LEVEL and general.log_level)",
     )
     parser.add_argument("--version", action="version", version=load_version())
 
@@ -266,7 +267,7 @@ def _http_request_level(record: logging.LogRecord) -> bool:
     return True
 
 
-def setup_logging(level: str) -> None:
+def setup_logging(level: str) -> logging.StreamHandler:
     format_string = (
         "%(levelname)s %(name)s: %(message)s"
         if os.getenv("JOURNAL_STREAM") or os.getenv("INVOCATION_ID")
@@ -277,6 +278,7 @@ def setup_logging(level: str) -> None:
     console = logging.StreamHandler()
     console.setLevel(level)
     logging.basicConfig(level=level, format=format_string, handlers=[console])
+    return console
 
 
 def resolve_config_path(args: argparse.Namespace) -> Path:
@@ -1929,6 +1931,18 @@ def _watch(config: AppConfig, args: argparse.Namespace, apobj: apprise.Apprise |
         client.close()
 
 
+def log_banner(version: str) -> None:
+    banner_lines = [
+        "||  OOO   N   N  L      EEEEE  I  H   H  AAAAA  RRRR   RRRR   ||",
+        "|| O   O  NN  N  L      E      I  H   H  A   A  R   R  R   R  ||",
+        "|| O   O  N N N  L      EEEE   I  HHHHH  AAAAA  RRRR   RRRR   ||",
+        "|| O   O  N  NN  L      E      I  H   H  A   A  R  R   R  R   ||",
+        f"||  OOO   N   N  LLLLL  EEEEE  I  H   H  A   A  R   R  R   R  || {version}",
+    ]
+    for line in banner_lines:
+        logger.info("%s", line)
+
+
 def main(argv: list[str] | None = None) -> int:
     if argv is None:
         argv = sys.argv[1:]
@@ -1943,17 +1957,14 @@ def main(argv: list[str] | None = None) -> int:
         parser.print_help()
         return 0
 
-    setup_logging(args.log_level)
+    try:
+        initial_level = console_log_level(args.log_level or os.getenv("ONLEIHARR_LOG_LEVEL", "INFO"))
+    except ConfigError:
+        parser.error("Invalid ONLEIHARR_LOG_LEVEL. Expected " + ", ".join(LOG_LEVELS))
+    console = setup_logging(initial_level)
     version = load_version()
-    banner_lines = [
-        "||  OOO   N   N  L      EEEEE  I  H   H  AAAAA  RRRR   RRRR   ||",
-        "|| O   O  NN  N  L      E      I  H   H  A   A  R   R  R   R  ||",
-        "|| O   O  N N N  L      EEEE   I  HHHHH  AAAAA  RRRR   RRRR   ||",
-        "|| O   O  N  NN  L      E      I  H   H  A   A  R  R   R  R   ||",
-        f"||  OOO   N   N  LLLLL  EEEEE  I  H   H  A   A  R   R  R   R  || {version}",
-    ]
-    for line in banner_lines:
-        logger.info("%s", line)
+    if args.install_user_systemd or args.init_config or first_start:
+        log_banner(version)
 
     if args.install_user_systemd:
         ensure_config_or_exit(config_path, allow_wizard=not args.no_wizard)
@@ -1991,17 +2002,22 @@ def main(argv: list[str] | None = None) -> int:
     ensure_config_or_exit(config_path, allow_wizard=not args.no_wizard)
 
     try:
-        config = load_config(config_path)
+        config = load_config(config_path, cli_log_level=args.log_level)
     except ConfigError as exc:
         if recover_invalid_config_or_exit(config_path, exc, allow_wizard=not args.no_wizard):
             try:
-                config = load_config(config_path)
+                config = load_config(config_path, cli_log_level=args.log_level)
             except ConfigError as retry_exc:
                 logger.error("Configuration error after recreating config: %s", retry_exc)
                 return 1
         else:
             logger.error("Configuration error: %s", exc)
             return 1
+
+    if config.general.log_level != initial_level:
+        console.setLevel(config.general.log_level)
+        logging.getLogger().setLevel(config.general.log_level)
+    log_banner(version)
 
     if args.interval is not None:
         config.general.poll_interval_secs = args.interval

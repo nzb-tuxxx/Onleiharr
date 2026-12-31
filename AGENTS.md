@@ -47,13 +47,13 @@ GitHub Actions and releases
 
 Configuration Expectations
 - `onleiharr.toml` must define:
-  - [general]: poll_interval_secs, watch_product_ids (optional list), and keyword_match_mode (`contains` or `word_start`, optional).
+  - [general]: poll_interval_secs, log_level (console and journal, default INFO), watch_product_ids (optional list), and keyword_match_mode (`contains` or `word_start`, optional).
   - [[watch_categories]]: category_ids/category_urls plus keywords for each category watch, optional notify_unmatched (default true).
   - [notification]: optional urls or apprise_config_path, events (new_media and my_media_download by default), log_level (CRITICAL by default), test_notification.
   - [credentials]: host, auth_type, onleihe_name or onleihe_id, and library_name or library_id; UPA also needs username/password, while OpenID uses a persisted session_path.
 - Optional `[external_auth]` for Munich OpenID only. Defaults are `auto_login = false`, `headless = true`, `timeout_secs = 120.0`, and `max_login_attempts = 5`. For automated login, `ONLEIHARR_EXTERNAL_USERNAME` and `ONLEIHARR_EXTERNAL_PASSWORD` override the section's username and password individually. Never write these credentials from the wizard.
 - Keep Playwright optional. Prefer system Chromium/Chrome and support managed Chromium. Auto-login attempts share a limit across an interrupted watch cycle. Preserve one recovery for UPA. Interactive `--login` must work without the service’s external credentials. Use one deadline for each automated browser attempt and validate form destinations before entering credentials.
-- Env overrides: `ONLEIHARR_CONFIG`, `ONLEIHARR_USERNAME`, `ONLEIHARR_PASSWORD`, `ONLEIHARR_HOST`, `ONLEIHARR_ONLEIHE_NAME`, `ONLEIHARR_ONLEIHE_ID`, `ONLEIHARR_LIBRARY_NAME`, `ONLEIHARR_LIBRARY_ID`, `ONLEIHARR_AUTH_TYPE`, `ONLEIHARR_SESSION_PATH`, `ONLEIHARR_WATCH_PRODUCT_IDS`, `ONLEIHARR_NOTIFICATION_EVENTS`, `ONLEIHARR_NOTIFICATION_LOG_LEVEL`, `ONLEIHARR_APPRISE_URLS`, `ONLEIHARR_APPRISE_CONFIG`, `ONLEIHARR_POLL_INTERVAL`, `ONLEIHARR_TEST_NOTIFICATION`, `ONLEIHARR_NOTIFICATION_ATTACH_DOWNLOADS`, and the `ONLEIHARR_GOUROU_*` variables.
+- Env overrides: `ONLEIHARR_CONFIG`, `ONLEIHARR_USERNAME`, `ONLEIHARR_PASSWORD`, `ONLEIHARR_HOST`, `ONLEIHARR_ONLEIHE_NAME`, `ONLEIHARR_ONLEIHE_ID`, `ONLEIHARR_LIBRARY_NAME`, `ONLEIHARR_LIBRARY_ID`, `ONLEIHARR_AUTH_TYPE`, `ONLEIHARR_SESSION_PATH`, `ONLEIHARR_WATCH_PRODUCT_IDS`, `ONLEIHARR_NOTIFICATION_EVENTS`, `ONLEIHARR_NOTIFICATION_LOG_LEVEL`, `ONLEIHARR_APPRISE_URLS`, `ONLEIHARR_APPRISE_CONFIG`, `ONLEIHARR_POLL_INTERVAL`, `ONLEIHARR_LOG_LEVEL`, `ONLEIHARR_TEST_NOTIFICATION`, `ONLEIHARR_NOTIFICATION_ATTACH_DOWNLOADS`, and the `ONLEIHARR_GOUROU_*` variables.
 - `watch_product_ids` are explicit product/series watches and do not use keyword checks.
 - `watch_categories` use the vendored API for category tree IDs (`categories=`) or Thema hierarchy searches (`categoryId=`) in separate watches. Accept HTTP URLs with a warning and supplemental filter or sort URLs when the watch supplies a category elsewhere. Always sort descending using only the watch’s explicit `sort_field` (`licence.stockChangedTimestamp` by default or `publicationDate`). Ignore URL sorting and warn once per watch on conflicts. Keep both wizard modes and the config loader on the same validation path. Apply global keyword_match_mode to both search types.
 - Do not add backward compatibility for old Onleihe v1/v2 frontend URLs unless explicitly requested.
@@ -102,7 +102,7 @@ Error Handling
 - Do not expose usernames, passwords, tokens, ACSM URLs, or full API responses in normal logs.
 
 Watcher logging and notifications
-- Choose the level by the outcome. The watcher forwards records at or above `notification.log_level` to Apprise. `OFF` disables forwarding. Keep the console threshold (`--log-level`) independent.
+- Choose the level by the outcome. The watcher forwards records at or above `notification.log_level` to Apprise. `OFF` disables forwarding. Keep the console threshold independent. Resolve `--log-level` before `ONLEIHARR_LOG_LEVEL`, then `general.log_level`, then `INFO`.
 - `DEBUG` for HTTP request lines and continued maintenance. Log per-watch summaries locally at `INFO`. Omit new counts on the first successful poll of each source, including recovery. Exclude retries and suppressed backfill from new counts.
 - `INFO` for normal milestones such as cache priming, successful downloads, maintenance ending and successful reauthentication.
 - `WARNING` when the watcher can adapt, wait or recover. Examples include entering maintenance, starting a fresh login and an unavailable optional downloader.

@@ -134,6 +134,7 @@ CLI/env precedence for config path: `-c/--config` > `ONLEIHARR_CONFIG` > OS defa
 ```toml
 [general]
 poll_interval_secs = 300.0
+# log_level = "INFO"  # Console and systemd journal
 # max_action_attempts = 3
 keyword_match_mode = "word_start"
 watch_product_ids = [
@@ -218,7 +219,7 @@ Environment overrides:
 - `ONLEIHARR_AUTH_TYPE`, `ONLEIHARR_SESSION_PATH`
 - `ONLEIHARR_WATCH_PRODUCT_IDS`
 - `ONLEIHARR_APPRISE_URLS`, `ONLEIHARR_APPRISE_CONFIG`
-- `ONLEIHARR_POLL_INTERVAL`, `ONLEIHARR_TEST_NOTIFICATION`
+- `ONLEIHARR_LOG_LEVEL`, `ONLEIHARR_POLL_INTERVAL`, `ONLEIHARR_TEST_NOTIFICATION`
 - `ONLEIHARR_GOUROU_BIN_DIR`, `ONLEIHARR_GOUROU_ADEPT_DIR`, `ONLEIHARR_GOUROU_DOWNLOAD_DIR`
 - `ONLEIHARR_GOUROU_DOWNLOAD_PERMISSIONS`, `ONLEIHARR_GOUROU_TIMEOUT`
 - `ONLEIHARR_GOUROU_REMOVE_DRM`, `ONLEIHARR_GOUROU_ACK_DRM`
@@ -268,7 +269,7 @@ Set `notify_unmatched = false` in any `[[watch_categories]]` table to exclude th
 
 Local automatic action diagnostics include the title, action and attempt number. When available, they include the HTTP status and a technical message ID or the transport error type. Forwarded diagnostics mask titles and message IDs.
 
-The watcher forwards logs at or above the configured threshold. From most to least severe, use `CRITICAL` for fatal errors including failed authentication after recovery, `ERROR` for failed operations, `WARNING` for maintenance and recovery attempts, `INFO` for progress, or `DEBUG` for individual polls. `OFF` disables log forwarding. Verbose levels can report activity even with `events = []`. The console uses its own `--log-level`. At `INFO`, each successful watch logs a local summary. The first successful poll establishes the baseline. Later summaries count new items after stock filtering, including unmatched titles even when their notifications are disabled. HTTP request lines require `--log-level DEBUG` and may include account identifiers.
+The watcher forwards logs at or above the configured threshold. From most to least severe, use `CRITICAL` for fatal errors including failed authentication after recovery, `ERROR` for failed operations, `WARNING` for maintenance and recovery attempts, `INFO` for progress, or `DEBUG` for individual polls. `OFF` disables log forwarding. Verbose levels can report activity even with `events = []`. Console and journal logging are independent of Apprise. The CLI flag `--log-level` overrides `ONLEIHARR_LOG_LEVEL`, which overrides `general.log_level`. The default is `INFO`. Valid console levels are `DEBUG`, `INFO`, `WARNING`, `ERROR` and `CRITICAL`. At `INFO`, each successful watch logs a local summary. The first successful poll establishes the baseline. Later summaries count new items after stock filtering, including unmatched titles even when their notifications are disabled. HTTP request lines require console level `DEBUG` and may include account identifiers.
 
 Set `attach_downloads = false` under `[notification]` to withhold downloaded files from all targets. File attachments are enabled by default. Covers, titles and links may still be sent. Local downloads continue as usual.
 
